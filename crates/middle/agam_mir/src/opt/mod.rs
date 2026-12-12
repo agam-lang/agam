@@ -262,11 +262,22 @@ mod tests {
         };
 
         let mutated = optimize_module(&mut module);
-        assert!(mutated, "optimize_module should return true when escape promotion rewrites an ArcAlloc");
+        assert!(
+            mutated,
+            "optimize_module should return true when escape promotion rewrites an ArcAlloc"
+        );
 
         let fn_opt = &module.functions[0];
-        let has_arc_alloc = fn_opt.blocks.iter().flat_map(|b| &b.instructions).any(|i| matches!(i.op, Op::ArcAlloc { .. }));
-        let has_alloca = fn_opt.blocks.iter().flat_map(|b| &b.instructions).any(|i| matches!(i.op, Op::Alloca { .. }));
+        let has_arc_alloc = fn_opt
+            .blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .any(|i| matches!(i.op, Op::ArcAlloc { .. }));
+        let has_alloca = fn_opt
+            .blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .any(|i| matches!(i.op, Op::Alloca { .. }));
         assert!(!has_arc_alloc, "All ArcAllocs should be promoted");
         assert!(has_alloca, "Promoted allocation should be Alloca");
         assert!(MirVerifier::verify_module(&module).is_ok());

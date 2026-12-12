@@ -1000,7 +1000,9 @@ fn main():
 
     #[test]
     fn test_base_implicit_decl_in_if_block_is_block_scoped() {
-        let r = parse_and_resolve("@lang.base\nfn main():\n    if true:\n        x = 1\n    return x\n");
+        let r = parse_and_resolve(
+            "@lang.base\nfn main():\n    if true:\n        x = 1\n    return x\n",
+        );
         assert!(
             r.errors
                 .iter()

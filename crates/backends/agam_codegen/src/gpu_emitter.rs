@@ -401,11 +401,7 @@ fn analyze_kernel_layout(func: &MirFunction) -> KernelLayout {
                     layout.local_types.insert(name.clone(), local_ty);
                     "i8*"
                 }
-                Op::ArcRetain { value } => layout
-                    .value_types
-                    .get(value)
-                    .copied()
-                    .unwrap_or("i64"),
+                Op::ArcRetain { value } => layout.value_types.get(value).copied().unwrap_or("i64"),
                 Op::ArcRelease { .. } | Op::StackDrop { .. } => "i64",
                 Op::StoreLocal { name, value } => {
                     let ty = layout

@@ -2597,7 +2597,9 @@ impl LlvmEmitter {
                 if val.ty == LlvmType::Str {
                     self.register_external_decl("free", "declare void @free(i8*)");
                     let _ = writeln!(out, "  call void @free(i8* {})", val.repr);
-                } else if val.ty == LlvmType::Struct || layout.value_struct_names.contains_key(value) {
+                } else if val.ty == LlvmType::Struct
+                    || layout.value_struct_names.contains_key(value)
+                {
                     let sname = layout.value_struct_names.get(value).cloned();
                     let drop_hook = sname.as_ref().and_then(|name| {
                         let hook1 = format!("__agam_drop_{}", name);
@@ -2624,11 +2626,8 @@ impl LlvmEmitter {
                                 instr.result.0, symbol, val.repr
                             );
                         } else {
-                            let _ = writeln!(
-                                out,
-                                "  call void @{}(%AgamStruct {})",
-                                symbol, val.repr
-                            );
+                            let _ =
+                                writeln!(out, "  call void @{}(%AgamStruct {})", symbol, val.repr);
                         }
                     }
                 }
@@ -8203,10 +8202,7 @@ fn main() -> i32:
                                 ty: point_ty,
                                 op: Op::StructConstruct {
                                     name: "Point".into(),
-                                    fields: vec![
-                                        ("x".into(), v_x),
-                                        ("y".into(), v_y),
-                                    ],
+                                    fields: vec![("x".into(), v_x), ("y".into(), v_y)],
                                 },
                             },
                             Instruction {

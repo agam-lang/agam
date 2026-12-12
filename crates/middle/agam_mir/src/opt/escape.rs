@@ -100,20 +100,18 @@ pub fn run_escape_and_promote(
 /// Primitive scalars (Unit, Bool, Char, Int, UInt, Float, Never) are trivially droppable.
 /// Aggregates (Str, Structs, Enums, Tensors) require destruction.
 pub fn type_needs_destruction(ty: TypeId) -> bool {
-    if let Some(builtin) = agam_sema::types::builtin_type_by_id(ty) {
-        match builtin {
+    !matches!(
+        agam_sema::types::builtin_type_by_id(ty),
+        Some(
             agam_sema::types::Type::Unit
-            | agam_sema::types::Type::Bool
-            | agam_sema::types::Type::Char
-            | agam_sema::types::Type::Int(_)
-            | agam_sema::types::Type::UInt(_)
-            | agam_sema::types::Type::Float(_)
-            | agam_sema::types::Type::Never => false,
-            _ => true,
-        }
-    } else {
-        true
-    }
+                | agam_sema::types::Type::Bool
+                | agam_sema::types::Type::Char
+                | agam_sema::types::Type::Int(_)
+                | agam_sema::types::Type::UInt(_)
+                | agam_sema::types::Type::Float(_)
+                | agam_sema::types::Type::Never
+        )
+    )
 }
 
 /// Intraprocedural whole-function, all-paths escape classification and atomic MIR rewrite.
@@ -185,10 +183,10 @@ pub fn rewrite_escape_and_promote(func: &mut MirFunction, purity: &CalleePurityI
                     Op::LoadLocal(name) => {
                         if let Some(roots) = local_aliases.get(name) {
                             for &root in roots {
-                                if let Some(aliases) = alias_sets.get_mut(&root) {
-                                    if aliases.insert(instr.result) {
-                                        changed = true;
-                                    }
+                                if let Some(aliases) = alias_sets.get_mut(&root)
+                                    && aliases.insert(instr.result)
+                                {
+                                    changed = true;
                                 }
                             }
                         }
@@ -219,10 +217,14 @@ pub fn rewrite_escape_and_promote(func: &mut MirFunction, purity: &CalleePurityI
                     }
                     Op::Phi(entries) => {
                         for (&root, aliases) in alias_sets.iter_mut() {
-                            let match_count = entries.iter().filter(|(_, v)| aliases.contains(v)).count();
+                            let match_count =
+                                entries.iter().filter(|(_, v)| aliases.contains(v)).count();
                             if match_count > 0 {
-                                let has_param = entries.iter().any(|(_, v)| func.params.iter().any(|p| p.value == *v));
-                                let has_non_matching = entries.iter().any(|(_, v)| !aliases.contains(v));
+                                let has_param = entries
+                                    .iter()
+                                    .any(|(_, v)| func.params.iter().any(|p| p.value == *v));
+                                let has_non_matching =
+                                    entries.iter().any(|(_, v)| !aliases.contains(v));
                                 if has_param || has_non_matching {
                                     mixed_roots.insert(root);
                                 } else if aliases.insert(instr.result) {
@@ -244,7 +246,11 @@ pub fn rewrite_escape_and_promote(func: &mut MirFunction, purity: &CalleePurityI
         // Return escape
         if let Terminator::Return(ret_val) = &block.terminator {
             for (&root, aliases) in &alias_sets {
-                if aliases.contains(ret_val) || aggregate_contains.get(ret_val).is_some_and(|s| s.contains(&root)) {
+                if aliases.contains(ret_val)
+                    || aggregate_contains
+                        .get(ret_val)
+                        .is_some_and(|s| s.contains(&root))
+                {
                     escaping_roots.insert(root);
                 }
             }
@@ -258,7 +264,11 @@ pub fn rewrite_escape_and_promote(func: &mut MirFunction, purity: &CalleePurityI
                     if !is_pure {
                         for arg in args {
                             for (&root, aliases) in &alias_sets {
-                                if aliases.contains(arg) || aggregate_contains.get(arg).is_some_and(|s| s.contains(&root)) {
+                                if aliases.contains(arg)
+                                    || aggregate_contains
+                                        .get(arg)
+                                        .is_some_and(|s| s.contains(&root))
+                                {
                                     escaping_roots.insert(root);
                                 }
                             }
@@ -268,7 +278,11 @@ pub fn rewrite_escape_and_promote(func: &mut MirFunction, purity: &CalleePurityI
                 Op::EffectPerform { args, .. } => {
                     for arg in args {
                         for (&root, aliases) in &alias_sets {
-                            if aliases.contains(arg) || aggregate_contains.get(arg).is_some_and(|s| s.contains(&root)) {
+                            if aliases.contains(arg)
+                                || aggregate_contains
+                                    .get(arg)
+                                    .is_some_and(|s| s.contains(&root))
+                            {
                                 escaping_roots.insert(root);
                             }
                         }
@@ -339,7 +353,10 @@ pub fn rewrite_escape_and_promote(func: &mut MirFunction, purity: &CalleePurityI
             if let Some(&alloc_block) = alloc_blocks.get(&root) {
                 // If allocation is inside a natural loop, drop before loop latches
                 let mut cleanups = Vec::new();
-                let in_loop = loop_forest.loops.iter().find(|l| l.blocks.contains(&alloc_block));
+                let in_loop = loop_forest
+                    .loops
+                    .iter()
+                    .find(|l| l.blocks.contains(&alloc_block));
                 if let Some(lp) = in_loop {
                     for &(latch, _) in &lp.back_edges {
                         cleanups.push(latch);
@@ -465,7 +482,8 @@ fn all_paths_covered_by_cleanups(
     let cleanup_set: HashSet<crate::ir::BlockId> = cleanups.iter().copied().collect();
     let exit_set: HashSet<crate::ir::BlockId> = pdt.exit_blocks.iter().copied().collect();
     let mut visited: HashSet<crate::ir::BlockId> = HashSet::new();
-    let mut queue: std::collections::VecDeque<crate::ir::BlockId> = std::collections::VecDeque::new();
+    let mut queue: std::collections::VecDeque<crate::ir::BlockId> =
+        std::collections::VecDeque::new();
 
     visited.insert(alloc_block);
     queue.push_back(alloc_block);
@@ -478,14 +496,13 @@ fn all_paths_covered_by_cleanups(
             return false;
         }
         for &succ in cfg.successors(curr) {
-            if let Some(lp) = in_loop {
-                if lp
+            if let Some(lp) = in_loop
+                && lp
                     .back_edges
                     .iter()
                     .any(|&(latch, header)| latch == curr && header == succ)
-                {
-                    return false;
-                }
+            {
+                return false;
             }
             if visited.insert(succ) {
                 queue.push_back(succ);
@@ -516,7 +533,10 @@ fn analyze_and_mutate_function_escape(
     for block in &func.blocks {
         for instr in &block.instructions {
             match &instr.op {
-                Op::Alloca { .. } | Op::ArcAlloc { .. } | Op::StructConstruct { .. } | Op::EnumConstruct { .. } => {
+                Op::Alloca { .. }
+                | Op::ArcAlloc { .. }
+                | Op::StructConstruct { .. }
+                | Op::EnumConstruct { .. } => {
                     allocations.insert(instr.result);
                     value_escapes.insert(instr.result, EscapeState::NoEscape);
                 }

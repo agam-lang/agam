@@ -344,7 +344,9 @@ impl MirVerifier {
             for block in &func.blocks {
                 for instr in &block.instructions {
                     match &instr.op {
-                        Op::Copy(src) | Op::ArcRetain { value: src } | Op::Cast { value: src, .. } => {
+                        Op::Copy(src)
+                        | Op::ArcRetain { value: src }
+                        | Op::Cast { value: src, .. } => {
                             if let Some(src_roots) = provenance.get(src).cloned() {
                                 let entry = provenance.entry(instr.result).or_default();
                                 for root in src_roots {
@@ -486,7 +488,11 @@ impl MirVerifier {
                             }
                         }
                     }
-                    Op::EffectPerform { effect, operation, args } => {
+                    Op::EffectPerform {
+                        effect,
+                        operation,
+                        args,
+                    } => {
                         for arg in args {
                             if let Some(roots) = provenance.get(arg)
                                 && !roots.is_empty()
@@ -494,7 +500,10 @@ impl MirVerifier {
                                 errors.push(MirVerificationError::EscapingStackAllocation {
                                     value: *arg,
                                     in_block: block.id,
-                                    reason: format!("passed across effect boundary {}.{}", effect, operation),
+                                    reason: format!(
+                                        "passed across effect boundary {}.{}",
+                                        effect, operation
+                                    ),
                                 });
                             }
                         }
@@ -520,7 +529,8 @@ impl MirVerifier {
                             errors.push(MirVerificationError::EscapingStackAllocation {
                                 value: *value,
                                 in_block: block.id,
-                                reason: "stack allocation stored into external function parameter".into(),
+                                reason: "stack allocation stored into external function parameter"
+                                    .into(),
                             });
                         }
                     }

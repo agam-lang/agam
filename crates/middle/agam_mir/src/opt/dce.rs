@@ -138,9 +138,9 @@ fn is_side_effectful(instr: &Instruction, live_locals: &HashSet<String>) -> bool
         Op::GpuKernelLaunch { .. } => true,
         Op::GpuSharedAlloc { .. } => false,
         Op::StoreIndex { .. } => true,
-        Op::StoreLocal { name, .. }
-        | Op::Alloca { name, .. }
-        | Op::ArcAlloc { name, .. } => live_locals.contains(name),
+        Op::StoreLocal { name, .. } | Op::Alloca { name, .. } | Op::ArcAlloc { name, .. } => {
+            live_locals.contains(name)
+        }
         Op::ArcRetain { .. } | Op::ArcRelease { .. } | Op::StackDrop { .. } => true,
         Op::GpuIntrinsic { .. } => true, // Conservatively mark as having side effects (like barriers)
         Op::InlineAsm { .. } => true,    // Inline ASM might have side effects

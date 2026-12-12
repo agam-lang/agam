@@ -732,7 +732,13 @@ impl PostDominatorTree {
             post_order.push(node);
         }
 
-        reverse_dfs(VIRTUAL_EXIT, cfg, &exit_blocks, &mut visited, &mut post_order);
+        reverse_dfs(
+            VIRTUAL_EXIT,
+            cfg,
+            &exit_blocks,
+            &mut visited,
+            &mut post_order,
+        );
 
         // Also visit any blocks not reached from exits (e.g. infinite loops)
         for block in &func.blocks {

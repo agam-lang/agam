@@ -145,12 +145,13 @@ pub fn parse_source_file(path: &Path, verbose: bool) -> Result<ParsedSource, Str
     }
 
     let mut source_features = source_feature_flags_from_tokens(&tokens);
-    let module = agam_parser::parse_with_mode(tokens, SourceId(0), syntax_mode).map_err(|errors| {
-        for err in &errors {
-            eprintln!("\x1b[1;31merror\x1b[0m: {}", err.message);
-        }
-        format!("{} parse error(s)", errors.len())
-    })?;
+    let module =
+        agam_parser::parse_with_mode(tokens, SourceId(0), syntax_mode).map_err(|errors| {
+            for err in &errors {
+                eprintln!("\x1b[1;31merror\x1b[0m: {}", err.message);
+            }
+            format!("{} parse error(s)", errors.len())
+        })?;
 
     if verbose {
         eprintln!(

@@ -1122,4 +1122,3 @@ mod tests {
         assert!(res.is_ok(), "AVX-512 transformed MIR must pass verifier");
     }
 }
-

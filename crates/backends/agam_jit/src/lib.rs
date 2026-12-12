@@ -1069,9 +1069,7 @@ impl AgamJit {
                 Ok(default_value(builder, result_ty, pointer_type))
             }
             Op::ArcRetain { value } => lookup_value(values, *value),
-            Op::ArcRelease { .. } => {
-                Ok(default_value(builder, result_ty, pointer_type))
-            }
+            Op::ArcRelease { .. } => Ok(default_value(builder, result_ty, pointer_type)),
             Op::StackDrop { value } => {
                 let val_ty = value_type(layout, *value);
                 if val_ty == JitType::Str {
@@ -1093,20 +1091,18 @@ impl AgamJit {
                     if let Some(target) = drop_fn {
                         if let Some(func_id) = self.func_ids.get(&target).copied() {
                             let source_ty = value_type(layout, *value);
-                            let user_param_tys = self.layouts.get(&target).map(|l| l.params.clone());
+                            let user_param_tys =
+                                self.layouts.get(&target).map(|l| l.params.clone());
                             let target_ty = user_param_tys
                                 .as_ref()
                                 .and_then(|p| p.get(0).copied())
                                 .unwrap_or(source_ty);
                             if let Ok(raw_val) = lookup_value(values, *value) {
                                 let arg_val = self.coerce_value(
-                                    builder,
-                                    raw_val,
-                                    source_ty,
-                                    target_ty,
-                                    mem_flags,
+                                    builder, raw_val, source_ty, target_ty, mem_flags,
                                 )?;
-                                let func_ref = self.module.declare_func_in_func(func_id, builder.func);
+                                let func_ref =
+                                    self.module.declare_func_in_func(func_id, builder.func);
                                 builder.ins().call(func_ref, &[arg_val]);
                             }
                         }
@@ -2581,7 +2577,10 @@ fn analyze_function(func: &MirFunction, return_types: &HashMap<String, JitType>)
                 }
                 Op::GetIndex { object, .. } => value_type(&layout, *object),
                 Op::Phi(entries) => {
-                    if let Some((_, v)) = entries.iter().find(|(_, v)| layout.value_struct_names.contains_key(v)) {
+                    if let Some((_, v)) = entries
+                        .iter()
+                        .find(|(_, v)| layout.value_struct_names.contains_key(v))
+                    {
                         if let Some(sname) = layout.value_struct_names.get(v).cloned() {
                             layout.value_struct_names.insert(instr.result, sname);
                         }

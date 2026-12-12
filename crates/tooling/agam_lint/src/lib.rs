@@ -663,7 +663,7 @@ impl Visitor for LintVisitor<'_> {
                                     ident.span,
                                 )
                                 .with_suggestion(format!(
-                                    "Declare explicitly with `var {} = ...`",
+                                    "Declare before the block or explicitly with `var {} = ...`",
                                     ident.name
                                 )),
                             );

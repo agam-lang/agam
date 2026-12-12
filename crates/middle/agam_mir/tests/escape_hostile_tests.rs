@@ -382,7 +382,10 @@ fn test_ast_rewrite_arc_alloc_promoted_to_alloca_with_copy_and_release_removed()
     };
 
     let changed = escape::rewrite_escape_and_promote(&mut func, &CalleePurityInfo::default());
-    assert!(changed, "Expected function to be transformed by rewrite_escape_and_promote");
+    assert!(
+        changed,
+        "Expected function to be transformed by rewrite_escape_and_promote"
+    );
 
     // Check AST instruction sequence
     let block = &func.blocks[0];
@@ -491,7 +494,10 @@ fn test_ast_rewrite_non_trivial_aggregate_emits_stack_drop() {
             found_stack_drop = true;
         }
     }
-    assert!(found_stack_drop, "Op::StackDrop MUST be emitted before ReturnVoid");
+    assert!(
+        found_stack_drop,
+        "Op::StackDrop MUST be emitted before ReturnVoid"
+    );
 
     assert!(
         MirVerifier::verify_function(&func).is_ok(),
@@ -568,8 +574,14 @@ fn test_ast_rewrite_diamond_branch_join_emits_stack_drop() {
     assert!(changed, "Diamond non-escaping aggregate must be promoted");
 
     // Neither B1 nor B2 should have StackDrop
-    assert!(func.blocks[1].instructions.is_empty(), "B1 must have no drop");
-    assert!(func.blocks[2].instructions.is_empty(), "B2 must have no drop");
+    assert!(
+        func.blocks[1].instructions.is_empty(),
+        "B1 must have no drop"
+    );
+    assert!(
+        func.blocks[2].instructions.is_empty(),
+        "B2 must have no drop"
+    );
 
     // B3 (the post-dominator) must have exactly one StackDrop
     let b3_drops = func.blocks[3]
@@ -577,7 +589,10 @@ fn test_ast_rewrite_diamond_branch_join_emits_stack_drop() {
         .iter()
         .filter(|i| matches!(i.op, Op::StackDrop { value } if value == v_alloc))
         .count();
-    assert_eq!(b3_drops, 1, "Exactly one StackDrop must be in join block B3");
+    assert_eq!(
+        b3_drops, 1,
+        "Exactly one StackDrop must be in join block B3"
+    );
 
     assert!(
         MirVerifier::verify_function(&func).is_ok(),
@@ -644,7 +659,10 @@ fn test_ast_rewrite_early_return_emits_stack_drop_both_paths() {
     };
 
     let changed = escape::rewrite_escape_and_promote(&mut func, &CalleePurityInfo::default());
-    assert!(changed, "Multi-exit non-escaping aggregate must be promoted");
+    assert!(
+        changed,
+        "Multi-exit non-escaping aggregate must be promoted"
+    );
 
     let b1_has_drop = func.blocks[1]
         .instructions
@@ -736,7 +754,10 @@ fn test_ast_rewrite_loop_emits_stack_drop_before_latch() {
         .instructions
         .iter()
         .any(|i| matches!(i.op, Op::StackDrop { value } if value == v_alloc));
-    assert!(b2_has_drop, "Loop latch block B2 must contain StackDrop before back-edge");
+    assert!(
+        b2_has_drop,
+        "Loop latch block B2 must contain StackDrop before back-edge"
+    );
 
     assert!(
         MirVerifier::verify_function(&func).is_ok(),

@@ -726,7 +726,13 @@ pub fn emit_c(module: &MirModule) -> String {
     // Function definitions
     for func in &module.functions {
         let layout = layouts.get(&func.name).expect("missing function layout");
-        emit_function(&mut output, func, layout, &module.struct_layouts, &user_functions);
+        emit_function(
+            &mut output,
+            func,
+            layout,
+            &module.struct_layouts,
+            &user_functions,
+        );
         writeln!(output).unwrap();
     }
 
@@ -780,7 +786,14 @@ fn emit_function(
 
     // Emit all basic blocks
     for block in &func.blocks {
-        emit_block(out, block, layout, func.name == "main", struct_layouts, user_functions);
+        emit_block(
+            out,
+            block,
+            layout,
+            func.name == "main",
+            struct_layouts,
+            user_functions,
+        );
     }
 
     writeln!(out, "}}").unwrap();
@@ -1854,10 +1867,7 @@ mod tests {
                                 ty: point_ty,
                                 op: Op::StructConstruct {
                                     name: "Point".into(),
-                                    fields: vec![
-                                        ("x".into(), v_x),
-                                        ("y".into(), v_y),
-                                    ],
+                                    fields: vec![("x".into(), v_x), ("y".into(), v_y)],
                                 },
                             },
                             Instruction {

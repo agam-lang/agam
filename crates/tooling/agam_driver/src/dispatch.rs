@@ -1207,7 +1207,8 @@ pub(crate) fn run_cli() {
                 if let Ok(src) = std::fs::read_to_string(file) {
                     let source_id = SourceId(0);
                     let (tokens, syntax_mode) = agam_lexer::tokenize_with_mode(&src, source_id);
-                    if let Ok(module) = agam_parser::parse_with_mode(tokens, source_id, syntax_mode) {
+                    if let Ok(module) = agam_parser::parse_with_mode(tokens, source_id, syntax_mode)
+                    {
                         let diagnostics = linter.lint_module(&module);
                         for d in diagnostics {
                             total_warnings += 1;

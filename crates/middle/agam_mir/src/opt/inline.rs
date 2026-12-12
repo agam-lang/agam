@@ -138,9 +138,8 @@ impl InlineState {
             .collect();
 
         for instr in &block.instructions {
-            if let Op::Alloca { name, .. }
-            | Op::ArcAlloc { name, .. }
-            | Op::LoadLocal(name) = &instr.op
+            if let Op::Alloca { name, .. } | Op::ArcAlloc { name, .. } | Op::LoadLocal(name) =
+                &instr.op
             {
                 names_to_rename.insert(name.clone());
             }
