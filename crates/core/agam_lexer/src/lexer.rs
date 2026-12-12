@@ -29,6 +29,8 @@ pub struct Lexer<'src> {
     indent_stack: Vec<usize>,
     /// Buffer of tokens waiting to be emitted (used for multiple Dedents).
     pending: VecDeque<Token>,
+    /// Nesting depth of `(`, `[`, `{` for suppressing Indent/Dedent inside brackets.
+    bracket_depth: usize,
     /// Whether we've reached EOF.
     eof_emitted: bool,
 }
@@ -42,6 +44,7 @@ impl<'src> Lexer<'src> {
             mode: SyntaxMode::Advance, // Default, will be updated by detect_mode
             indent_stack: vec![0],
             pending: VecDeque::new(),
+            bracket_depth: 0,
             eof_emitted: false,
         };
         lexer.detect_mode();
@@ -111,6 +114,7 @@ impl<'src> Lexer<'src> {
         // If in base mode, handle indentation if we're at the start of a line and it's not empty
         if (self.mode == SyntaxMode::BaseStatic || self.mode == SyntaxMode::BaseDynamic)
             && is_line_start
+            && self.bracket_depth == 0
             && let Some(c) = self.cursor.peek()
         {
             // Ignore indentation on empty lines or comments
@@ -165,12 +169,30 @@ impl<'src> Lexer<'src> {
             }
 
             // ── Single-char delimiters ──
-            '(' => self.make_token(TokenKind::LParen, start, "("),
-            ')' => self.make_token(TokenKind::RParen, start, ")"),
-            '[' => self.make_token(TokenKind::LBracket, start, "["),
-            ']' => self.make_token(TokenKind::RBracket, start, "]"),
-            '{' => self.make_token(TokenKind::LBrace, start, "{"),
-            '}' => self.make_token(TokenKind::RBrace, start, "}"),
+            '(' => {
+                self.bracket_depth += 1;
+                self.make_token(TokenKind::LParen, start, "(")
+            }
+            ')' => {
+                self.bracket_depth = self.bracket_depth.saturating_sub(1);
+                self.make_token(TokenKind::RParen, start, ")")
+            }
+            '[' => {
+                self.bracket_depth += 1;
+                self.make_token(TokenKind::LBracket, start, "[")
+            }
+            ']' => {
+                self.bracket_depth = self.bracket_depth.saturating_sub(1);
+                self.make_token(TokenKind::RBracket, start, "]")
+            }
+            '{' => {
+                self.bracket_depth += 1;
+                self.make_token(TokenKind::LBrace, start, "{")
+            }
+            '}' => {
+                self.bracket_depth = self.bracket_depth.saturating_sub(1);
+                self.make_token(TokenKind::RBrace, start, "}")
+            }
             ',' => self.make_token(TokenKind::Comma, start, ","),
             ';' => self.make_token(TokenKind::Semicolon, start, ";"),
             '~' => self.make_token(TokenKind::Tilde, start, "~"),
@@ -911,6 +933,70 @@ mod tests {
         assert_eq!(
             kinds("result?"),
             vec![TokenKind::Identifier, TokenKind::Question, TokenKind::Eof]
+        );
+    }
+
+    #[test]
+    fn test_base_multiline_struct_literal_no_indent() {
+        let src = "@lang.base\nlet p = Point {\n    x: 1,\n    y: 2\n}\n";
+        let tokens = kinds(src);
+        assert!(
+            !tokens.contains(&TokenKind::Indent) && !tokens.contains(&TokenKind::Dedent),
+            "multiline struct literal in @lang.base must not emit Indent/Dedent: {tokens:?}"
+        );
+    }
+
+    #[test]
+    fn test_base_multiline_array_no_indent() {
+        let src = "@lang.base\nlet xs = [\n    1,\n    2,\n    3\n]\n";
+        let tokens = kinds(src);
+        assert!(
+            !tokens.contains(&TokenKind::Indent) && !tokens.contains(&TokenKind::Dedent),
+            "multiline array in @lang.base must not emit Indent/Dedent: {tokens:?}"
+        );
+    }
+
+    #[test]
+    fn test_base_multiline_call_args_no_indent() {
+        let src = "@lang.base\nlet r = add(\n    10,\n    20\n)\n";
+        let tokens = kinds(src);
+        assert!(
+            !tokens.contains(&TokenKind::Indent) && !tokens.contains(&TokenKind::Dedent),
+            "multiline call args in @lang.base must not emit Indent/Dedent: {tokens:?}"
+        );
+    }
+
+    // Brace/indent mixing policy in @lang.base:
+    // - Standard `:` + Indent/Dedent blocks are supported at top level and nested.
+    // - `{ ... }` blocks suppress Indent/Dedent while `bracket_depth > 0`.
+    // - A `:`-indented block containing `{ ... }` works: outer Indent/Dedent
+    //   delimit the `:` block while inner `{ ... }` suppresses nested Indent/Dedent.
+    // - A `{ ... }` block containing a `:`-indented block has its inner Indent/Dedent
+    //   suppressed because `bracket_depth > 0` inside `{ ... }`.
+
+    #[test]
+    fn test_base_brace_block_containing_colon_indent_suppresses_inner_indent() {
+        let src = "@lang.base\nfn main() {\n    if true:\n        let x = 1\n}\n";
+        let tokens = kinds(src);
+        assert!(
+            !tokens.contains(&TokenKind::Indent) && !tokens.contains(&TokenKind::Dedent),
+            "Indent/Dedent must be suppressed inside `{{ ... }}`: {tokens:?}"
+        );
+    }
+
+    #[test]
+    fn test_base_colon_indent_containing_brace_block() {
+        let src = "@lang.base\nfn main():\n    if true {\n        let x = 1\n    }\n    return 0\n";
+        let tokens = kinds(src);
+        let indent_count = tokens.iter().filter(|k| **k == TokenKind::Indent).count();
+        let dedent_count = tokens.iter().filter(|k| **k == TokenKind::Dedent).count();
+        assert_eq!(
+            indent_count, 1,
+            "outer `:` block must emit 1 Indent while inner `{{ ... }}` emits 0: {tokens:?}"
+        );
+        assert_eq!(
+            dedent_count, 1,
+            "outer `:` block must emit 1 Dedent: {tokens:?}"
         );
     }
 }
