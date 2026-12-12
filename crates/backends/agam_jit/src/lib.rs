@@ -5529,8 +5529,12 @@ fn main() -> i32:
     fn test_stack_drop_destructor_string() {
         test_reset_free_call_count();
         let b0 = BlockId(0);
-        let v_str = ValueId(0);
-        let v_drop = ValueId(1);
+        let v_alloc = ValueId(0);
+        let v_lit = ValueId(1);
+        let v_store = ValueId(2);
+        let v_loaded = ValueId(3);
+        let v_drop = ValueId(4);
+        let v_ret = ValueId(5);
 
         let module = MirModule {
             functions: vec![MirFunction {
@@ -5543,22 +5547,43 @@ fn main() -> i32:
                     id: b0,
                     instructions: vec![
                         Instruction {
-                            result: v_str,
-                            ty: TypeId(2), // Str
+                            result: v_alloc,
+                            ty: TypeId(3), // Str
+                            op: Op::ArcAlloc {
+                                name: "s".into(),
+                                ty: TypeId(3),
+                            },
+                        },
+                        Instruction {
+                            result: v_lit,
+                            ty: TypeId(3), // Str
                             op: Op::ConstString("hello_drop".into()),
+                        },
+                        Instruction {
+                            result: v_store,
+                            ty: TypeId(3),
+                            op: Op::StoreLocal {
+                                name: "s".into(),
+                                value: v_lit,
+                            },
+                        },
+                        Instruction {
+                            result: v_loaded,
+                            ty: TypeId(3),
+                            op: Op::LoadLocal("s".into()),
                         },
                         Instruction {
                             result: v_drop,
                             ty: TypeId(0),
-                            op: Op::StackDrop { value: v_str },
+                            op: Op::StackDrop { value: v_loaded },
                         },
                         Instruction {
-                            result: ValueId(2),
+                            result: v_ret,
                             ty: i32_ty(),
                             op: Op::ConstInt(0),
                         },
                     ],
-                    terminator: Terminator::Return(ValueId(2)),
+                    terminator: Terminator::Return(v_ret),
                 }],
                 target: Default::default(),
                 gpu_config: None,

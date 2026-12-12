@@ -1060,3 +1060,209 @@ fn test_verifier_adversarial_evasion_rejected() {
         );
     }
 }
+
+#[test]
+fn test_hostile_diamond_one_arm_alloc_preserves_release() {
+    // Allocation in one arm of a diamond:
+    // b_entry -> { b_left (ArcAlloc + ArcRelease), b_right } -> b_join (ReturnVoid)
+    // b_left does not dominate b_join, so StackDrop cannot be placed at b_join.
+    // Soundness invariant: must NOT delete ArcRelease without proving StackDrop;
+    // ArcAlloc and ArcRelease must remain intact.
+    let b_entry = BlockId(0);
+    let b_left = BlockId(1);
+    let b_right = BlockId(2);
+    let b_join = BlockId(3);
+
+    let v_cond = ValueId(0);
+    let v_alloc = ValueId(1);
+    let v_rel = ValueId(2);
+
+    let mut func = MirFunction {
+        name: "diamond_one_arm".into(),
+        generics: vec![],
+        params: vec![],
+        return_ty: TypeId(0),
+        entry: b_entry,
+        blocks: vec![
+            BasicBlock {
+                id: b_entry,
+                instructions: vec![Instruction {
+                    result: v_cond,
+                    ty: TypeId(0),
+                    op: Op::ConstInt(1),
+                }],
+                terminator: Terminator::Branch {
+                    condition: v_cond,
+                    then_block: b_left,
+                    else_block: b_right,
+                },
+            },
+            BasicBlock {
+                id: b_left,
+                instructions: vec![
+                    Instruction {
+                        result: v_alloc,
+                        ty: TypeId(3), // Str (non-trivial)
+                        op: Op::ArcAlloc {
+                            name: "arm_str".into(),
+                            ty: TypeId(3),
+                        },
+                    },
+                    Instruction {
+                        result: v_rel,
+                        ty: TypeId(0),
+                        op: Op::ArcRelease { value: v_alloc },
+                    },
+                ],
+                terminator: Terminator::Jump(b_join),
+            },
+            BasicBlock {
+                id: b_right,
+                instructions: vec![],
+                terminator: Terminator::Jump(b_join),
+            },
+            BasicBlock {
+                id: b_join,
+                instructions: vec![],
+                terminator: Terminator::ReturnVoid,
+            },
+        ],
+        target: Default::default(),
+        gpu_config: None,
+    };
+
+    let _changed = escape::rewrite_escape_and_promote(&mut func, &CalleePurityInfo::default());
+
+    let has_arc_alloc = func
+        .blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .any(|i| matches!(i.op, Op::ArcAlloc { .. }));
+    let has_arc_release = func
+        .blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .any(|i| matches!(i.op, Op::ArcRelease { .. }));
+    let has_stack_drop = func
+        .blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .any(|i| matches!(i.op, Op::StackDrop { .. }));
+
+    assert!(
+        has_stack_drop || (has_arc_alloc && has_arc_release),
+        "Diamond one-arm allocation must either StackDrop on every path or keep ArcAlloc + ArcRelease"
+    );
+    assert!(MirVerifier::verify_function(&func).is_ok());
+}
+
+#[test]
+fn test_hostile_loop_break_alloc_preserves_release() {
+    // Allocation inside a loop with a break path to an exit block not dominated by alloc_block:
+    // b_entry -> b_header -> { b_body, b_exit }
+    // b_body (ArcAlloc) -> { b_break -> b_exit, b_latch (ArcRelease) -> b_header }
+    // Soundness invariant: b_break reaches b_exit without hitting a StackDrop, so
+    // ArcAlloc and ArcRelease must remain intact (no silent leak on break).
+    let b_entry = BlockId(0);
+    let b_header = BlockId(1);
+    let b_body = BlockId(2);
+    let b_break = BlockId(3);
+    let b_latch = BlockId(4);
+    let b_exit = BlockId(5);
+
+    let v_cond = ValueId(0);
+    let v_break_cond = ValueId(1);
+    let v_alloc = ValueId(2);
+    let v_rel = ValueId(3);
+
+    let mut func = MirFunction {
+        name: "loop_break_alloc".into(),
+        generics: vec![],
+        params: vec![],
+        return_ty: TypeId(0),
+        entry: b_entry,
+        blocks: vec![
+            BasicBlock {
+                id: b_entry,
+                instructions: vec![
+                    Instruction {
+                        result: v_cond,
+                        ty: TypeId(0),
+                        op: Op::ConstInt(1),
+                    },
+                    Instruction {
+                        result: v_break_cond,
+                        ty: TypeId(0),
+                        op: Op::ConstInt(0),
+                    },
+                ],
+                terminator: Terminator::Jump(b_header),
+            },
+            BasicBlock {
+                id: b_header,
+                instructions: vec![],
+                terminator: Terminator::Branch {
+                    condition: v_cond,
+                    then_block: b_body,
+                    else_block: b_exit,
+                },
+            },
+            BasicBlock {
+                id: b_body,
+                instructions: vec![Instruction {
+                    result: v_alloc,
+                    ty: TypeId(3), // Str (non-trivial)
+                    op: Op::ArcAlloc {
+                        name: "loop_str".into(),
+                        ty: TypeId(3),
+                    },
+                }],
+                terminator: Terminator::Branch {
+                    condition: v_break_cond,
+                    then_block: b_break,
+                    else_block: b_latch,
+                },
+            },
+            BasicBlock {
+                id: b_break,
+                instructions: vec![],
+                terminator: Terminator::Jump(b_exit),
+            },
+            BasicBlock {
+                id: b_latch,
+                instructions: vec![Instruction {
+                    result: v_rel,
+                    ty: TypeId(0),
+                    op: Op::ArcRelease { value: v_alloc },
+                }],
+                terminator: Terminator::Jump(b_header),
+            },
+            BasicBlock {
+                id: b_exit,
+                instructions: vec![],
+                terminator: Terminator::ReturnVoid,
+            },
+        ],
+        target: Default::default(),
+        gpu_config: None,
+    };
+
+    let _changed = escape::rewrite_escape_and_promote(&mut func, &CalleePurityInfo::default());
+
+    let has_arc_alloc = func
+        .blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .any(|i| matches!(i.op, Op::ArcAlloc { .. }));
+    let has_arc_release = func
+        .blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .any(|i| matches!(i.op, Op::ArcRelease { .. }));
+
+    assert!(
+        has_arc_alloc && has_arc_release,
+        "Loop with uncovered break path must keep ArcAlloc and ArcRelease intact"
+    );
+    assert!(MirVerifier::verify_function(&func).is_ok());
+}

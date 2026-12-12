@@ -1756,8 +1756,11 @@ mod tests {
                     instructions: vec![
                         Instruction {
                             result: v_str,
-                            ty: agam_sema::symbol::TypeId(2), // Str
-                            op: Op::ConstString("hello c heap".into()),
+                            ty: agam_sema::symbol::TypeId(3), // Str
+                            op: Op::ArcAlloc {
+                                name: "s".into(),
+                                ty: agam_sema::symbol::TypeId(3),
+                            },
                         },
                         Instruction {
                             result: v_drop,

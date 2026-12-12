@@ -328,16 +328,19 @@ pub fn rewrite_escape_and_promote(func: &mut MirFunction, purity: &CalleePurityI
 
     // Determine cleanup blocks for each non-trivial promoted root
     let mut root_cleanup_blocks: HashMap<ValueId, Vec<crate::ir::BlockId>> = HashMap::new();
+    let mut unprovable_roots: HashSet<ValueId> = HashSet::new();
     for &root in &promotable_roots {
         let (_, ty) = match arc_allocs.get(&root) {
             Some(info) => info,
             None => continue,
         };
         if type_needs_destruction(*ty) {
+            let mut proven = false;
             if let Some(&alloc_block) = alloc_blocks.get(&root) {
                 // If allocation is inside a natural loop, drop before loop latches
                 let mut cleanups = Vec::new();
-                if let Some(lp) = loop_forest.loops.iter().find(|l| l.blocks.contains(&alloc_block)) {
+                let in_loop = loop_forest.loops.iter().find(|l| l.blocks.contains(&alloc_block));
+                if let Some(lp) = in_loop {
                     for &(latch, _) in &lp.back_edges {
                         cleanups.push(latch);
                     }
@@ -353,7 +356,16 @@ pub fn rewrite_escape_and_promote(func: &mut MirFunction, purity: &CalleePurityI
                 cleanups.retain(|&b| dom_tree.dominates(alloc_block, b));
                 cleanups.sort_by_key(|b| b.0);
                 cleanups.dedup();
-                root_cleanup_blocks.insert(root, cleanups);
+
+                if !cleanups.is_empty()
+                    && all_paths_covered_by_cleanups(alloc_block, &cleanups, &cfg, &pdt, in_loop)
+                {
+                    root_cleanup_blocks.insert(root, cleanups);
+                    proven = true;
+                }
+            }
+            if !proven {
+                unprovable_roots.insert(root);
             }
         }
     }
@@ -372,6 +384,9 @@ pub fn rewrite_escape_and_promote(func: &mut MirFunction, purity: &CalleePurityI
         + 1;
 
     for &root in &promotable_roots {
+        if unprovable_roots.contains(&root) {
+            continue;
+        }
         let (name, ty) = match arc_allocs.get(&root) {
             Some(info) => (info.0.clone(), info.1),
             None => continue,
@@ -436,6 +451,49 @@ pub fn rewrite_escape_and_promote(func: &mut MirFunction, purity: &CalleePurityI
     }
 
     any_mutated
+}
+
+/// Verifies that every execution path starting at `alloc_block` hits a block in `cleanups`
+/// before reaching any function exit block or traversing a loop back-edge.
+fn all_paths_covered_by_cleanups(
+    alloc_block: crate::ir::BlockId,
+    cleanups: &[crate::ir::BlockId],
+    cfg: &crate::analysis::ControlFlowGraph,
+    pdt: &crate::analysis::PostDominatorTree,
+    in_loop: Option<&crate::analysis::NaturalLoop>,
+) -> bool {
+    let cleanup_set: HashSet<crate::ir::BlockId> = cleanups.iter().copied().collect();
+    let exit_set: HashSet<crate::ir::BlockId> = pdt.exit_blocks.iter().copied().collect();
+    let mut visited: HashSet<crate::ir::BlockId> = HashSet::new();
+    let mut queue: std::collections::VecDeque<crate::ir::BlockId> = std::collections::VecDeque::new();
+
+    visited.insert(alloc_block);
+    queue.push_back(alloc_block);
+
+    while let Some(curr) = queue.pop_front() {
+        if cleanup_set.contains(&curr) {
+            continue;
+        }
+        if exit_set.contains(&curr) {
+            return false;
+        }
+        for &succ in cfg.successors(curr) {
+            if let Some(lp) = in_loop {
+                if lp
+                    .back_edges
+                    .iter()
+                    .any(|&(latch, header)| latch == curr && header == succ)
+                {
+                    return false;
+                }
+            }
+            if visited.insert(succ) {
+                queue.push_back(succ);
+            }
+        }
+    }
+
+    true
 }
 
 fn analyze_and_mutate_function_escape(
