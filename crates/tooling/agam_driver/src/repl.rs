@@ -552,13 +552,13 @@ pub(crate) fn build_headless_warm_state(
         );
     }
 
-    let tokens = agam_lexer::tokenize(&source, SourceId(0));
+    let (tokens, syntax_mode) = agam_lexer::tokenize_with_mode(&source, SourceId(0));
     if verbose {
         eprintln!("[agamc] Lexed {} tokens", tokens.len());
     }
 
     let mut source_features = source_feature_flags_from_tokens(&tokens);
-    let module = match agam_parser::parse(tokens, SourceId(0)) {
+    let module = match agam_parser::parse_with_mode(tokens, SourceId(0), syntax_mode) {
         Ok(module) => module,
         Err(errors) => {
             let mut stderr = render_headless_parse_errors(&errors);

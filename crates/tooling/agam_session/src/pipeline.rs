@@ -32,9 +32,9 @@ impl CompilerSession {
         source: &str,
         source_id: SourceId,
     ) -> Result<Module, Vec<Diagnostic>> {
-        let tokens = agam_lexer::tokenize(source, source_id);
+        let (tokens, syntax_mode) = agam_lexer::tokenize_with_mode(source, source_id);
 
-        match agam_parser::parse(tokens, source_id) {
+        match agam_parser::parse_with_mode(tokens, source_id, syntax_mode) {
             Ok(module) => Ok(module),
             Err(parse_errors) => {
                 let diags: Vec<Diagnostic> = parse_errors

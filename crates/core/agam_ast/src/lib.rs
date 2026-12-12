@@ -24,6 +24,15 @@ use agam_errors::Span;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NodeId(pub u32);
 
+/// Syntax profile for a parsed Agam module (`@lang.base`, `@lang.base.dynamic`, `@lang.advance`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SyntaxProfile {
+    #[default]
+    BaseStatic,
+    BaseDynamic,
+    Advance,
+}
+
 /// A complete Agam source file.
 #[derive(Debug, Clone)]
 pub struct Module {
@@ -31,6 +40,8 @@ pub struct Module {
     pub span: Span,
     /// Module-level doc comments (from `//!` or `#!`).
     pub doc_comments: Vec<String>,
+    /// Syntax profile detected from the module's `@lang.*` header.
+    pub syntax_profile: SyntaxProfile,
     /// Top-level declarations in the file.
     pub declarations: Vec<decl::Decl>,
 }

@@ -31,6 +31,8 @@ pub struct Resolver {
     pub scopes: ScopeStack,
     pub types: TypeStore,
     pub errors: Vec<ResolveError>,
+    /// Whether the module being resolved uses `@lang.base` / `@lang.base.dynamic`.
+    pub is_base_mode: bool,
 }
 
 impl Resolver {
@@ -39,6 +41,7 @@ impl Resolver {
             scopes: ScopeStack::new(),
             types: TypeStore::new(),
             errors: Vec::new(),
+            is_base_mode: true,
         };
         resolver.declare_builtin_functions();
         resolver
@@ -46,6 +49,7 @@ impl Resolver {
 
     /// Run name resolution on a parsed module.
     pub fn resolve_module(&mut self, module: &Module) {
+        self.is_base_mode = module.syntax_profile != SyntaxProfile::Advance;
         // First pass: declare all top-level names (so functions can call each other).
         for decl in &module.declarations {
             self.declare_top_level(decl);
@@ -484,8 +488,26 @@ impl Resolver {
                 self.resolve_expr(index);
             }
             ExprKind::Assign { target, value } => {
-                self.resolve_expr(target);
                 self.resolve_expr(value);
+                if let ExprKind::Identifier(ident) = &target.kind {
+                    if let Some(id) = self.scopes.lookup(&ident.name) {
+                        self.scopes.mark_used(id);
+                    } else if self.is_base_mode {
+                        let ty = self.types.fresh_var();
+                        let _ = self.scopes.declare(
+                            ident.name.clone(),
+                            SymbolKind::Variable { mutable: true, ty },
+                            ident.span,
+                        );
+                    } else {
+                        self.errors.push(ResolveError {
+                            message: format!("undeclared identifier '{}'", ident.name),
+                            span: target.span,
+                        });
+                    }
+                } else {
+                    self.resolve_expr(target);
+                }
             }
             ExprKind::CompoundAssign { target, value, .. } => {
                 self.resolve_expr(target);
@@ -864,7 +886,7 @@ mod tests {
                 break;
             }
         }
-        let mut parser = agam_parser::Parser::new(tokens);
+        let mut parser = agam_parser::Parser::new_with_mode(tokens, lexer.mode);
         let module = parser.parse_module(source_id).expect("parse failed");
 
         let mut resolver = Resolver::new();
@@ -949,5 +971,61 @@ fn main():
             "expected imported symbols sin and cosine to resolve: {:?}",
             undeclared
         );
+    }
+
+    #[test]
+    fn test_base_mode_implicit_declaration_and_outer_assign() {
+        let r = parse_and_resolve(
+            "@lang.base\nfn main():\n    x = 1\n    if true:\n        x = 2\n    return x\n",
+        );
+        assert!(r.errors.is_empty(), "unexpected errors: {:?}", r.errors);
+    }
+
+    #[test]
+    fn test_advance_mode_undeclared_assign_is_error() {
+        let r = parse_and_resolve("@lang.advance\nfn main() {\n    x = 1;\n}\n");
+        assert!(
+            r.errors
+                .iter()
+                .any(|e| e.message.contains("undeclared identifier 'x'")),
+            "expected undeclared identifier error in @lang.advance, got: {:?}",
+            r.errors
+        );
+    }
+
+    // Scoping rule for implicit declaration in `@lang.base` / `@lang.base.dynamic`:
+    // Implicit `x = e` is **block-scoped**: it declares `x` as a mutable local in the
+    // innermost active block scope if and only if `x` is unbound in every enclosing scope;
+    // otherwise it resolves as an assignment to the nearest enclosing binding of `x`.
+
+    #[test]
+    fn test_base_implicit_decl_in_if_block_is_block_scoped() {
+        let r = parse_and_resolve("@lang.base\nfn main():\n    if true:\n        x = 1\n    return x\n");
+        assert!(
+            r.errors
+                .iter()
+                .any(|e| e.message.contains("undeclared identifier 'x'")),
+            "block-scoped implicit decl in `if` must not leak `x` after block: {:?}",
+            r.errors
+        );
+    }
+
+    #[test]
+    fn test_base_implicit_assign_inside_loop_body() {
+        let r = parse_and_resolve(
+            "@lang.base\nfn main():\n    total = 0\n    for i in [1, 2, 3]:\n        local_tmp = i\n        total = total + local_tmp\n    return total\n",
+        );
+        assert!(r.errors.is_empty(), "unexpected errors: {:?}", r.errors);
+    }
+
+    #[test]
+    fn test_base_inner_closure_assign_vs_explicit_shadow() {
+        // Note: Agam's parser does not support nested `fn` inside blocks; using a closure `||:`.
+        // Without `let`/`var`, `x = 2` in an inner scope finds outer `x` in enclosing scope
+        // and assigns to it; explicit `let x = 2` shadows it.
+        let r = parse_and_resolve(
+            "@lang.base\nfn outer():\n    x = 1\n    let assign_outer = ||:\n        x = 2\n    let shadow_inner = ||:\n        let x = 3\n        return x\n    return x\n",
+        );
+        assert!(r.errors.is_empty(), "unexpected errors: {:?}", r.errors);
     }
 }

@@ -42,6 +42,7 @@ pub struct TypeChecker {
     pub engine: InferenceEngine,
     pub errors: Vec<TypeError>,
     pub smt_cache: VerificationCache,
+    pub is_base_mode: bool,
 }
 
 impl TypeChecker {
@@ -54,11 +55,13 @@ impl TypeChecker {
             engine: InferenceEngine::new(capacity),
             errors: Vec::new(),
             smt_cache: VerificationCache::new(),
+            is_base_mode: resolver.is_base_mode,
         }
     }
 
     /// Run type checking on a module.
     pub fn check_module(&mut self, module: &Module) {
+        self.is_base_mode = module.syntax_profile != SyntaxProfile::Advance;
         for decl in &module.declarations {
             self.check_decl(decl);
         }
@@ -413,8 +416,22 @@ impl TypeChecker {
 
             // ── Assignment ──
             ExprKind::Assign { target, value } => {
-                let lt = self.infer_expr(target);
                 let rt = self.infer_expr(value);
+                if self.is_base_mode
+                    && let ExprKind::Identifier(ident) = &target.kind
+                    && self.scopes.lookup(&ident.name).is_none()
+                {
+                    let _ = self.scopes.declare(
+                        ident.name.clone(),
+                        SymbolKind::Variable {
+                            mutable: true,
+                            ty: rt,
+                        },
+                        ident.span,
+                    );
+                    return self.types.unit();
+                }
+                let lt = self.infer_expr(target);
                 self.engine.constrain(lt, rt, "assignment type mismatch");
                 self.types.unit()
             }
@@ -822,7 +839,7 @@ mod tests {
                 break;
             }
         }
-        let mut parser = agam_parser::Parser::new(tokens);
+        let mut parser = agam_parser::Parser::new_with_mode(tokens, lexer.mode);
         let module = parser.parse_module(source_id).expect("parse failed");
 
         let mut resolver = Resolver::new();

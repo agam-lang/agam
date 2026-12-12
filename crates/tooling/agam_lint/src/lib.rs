@@ -46,6 +46,7 @@ impl LintCode {
     pub const SELF_COMPARISON: Self = Self("L005");
     pub const COGNITIVE_COMPLEXITY: Self = Self("L006");
     pub const EMPTY_BLOCK: Self = Self("L007");
+    pub const IMPLICIT_DECLARATION: Self = Self("L008");
 
     pub fn as_str(&self) -> &'static str {
         self.0
@@ -75,6 +76,7 @@ impl<'de> Deserialize<'de> for LintCode {
             "L005" => Ok(LintCode::SELF_COMPARISON),
             "L006" => Ok(LintCode::COGNITIVE_COMPLEXITY),
             "L007" => Ok(LintCode::EMPTY_BLOCK),
+            "L008" => Ok(LintCode::IMPLICIT_DECLARATION),
             _ => Ok(LintCode("L000")),
         }
     }
@@ -233,17 +235,26 @@ impl<'a> LintContext<'a> {
             }
         }
     }
+
+    fn is_declared(&self, name: &str) -> bool {
+        self.scopes
+            .iter()
+            .rev()
+            .any(|scope| scope.variables.contains_key(name))
+    }
 }
 
 /// AST visitor that collects and computes all lint diagnostics.
 struct LintVisitor<'a> {
     ctx: LintContext<'a>,
+    is_base_mode: bool,
 }
 
 impl<'a> LintVisitor<'a> {
     fn new(config: &'a LintConfig) -> Self {
         Self {
             ctx: LintContext::new(config),
+            is_base_mode: true,
         }
     }
 }
@@ -631,7 +642,41 @@ impl Visitor for LintVisitor<'_> {
                 }
             }
 
-            ExprKind::Assign { target, value } | ExprKind::CompoundAssign { target, value, .. } => {
+            ExprKind::Assign { target, value } => {
+                self.visit_expr(value);
+                if let ExprKind::Identifier(ident) = &target.kind {
+                    if self.is_base_mode && !self.ctx.is_declared(&ident.name) {
+                        self.ctx.declare_variable(&ident.name, ident.span);
+                        let level = self
+                            .ctx
+                            .config
+                            .get_level(LintCode::IMPLICIT_DECLARATION, LintLevel::Warn);
+                        if level != LintLevel::Allow {
+                            self.ctx.diagnostics.push(
+                                LintDiagnostic::new(
+                                    LintCode::IMPLICIT_DECLARATION,
+                                    level,
+                                    format!(
+                                        "Implicit variable declaration `{}` via assignment",
+                                        ident.name
+                                    ),
+                                    ident.span,
+                                )
+                                .with_suggestion(format!(
+                                    "Declare explicitly with `var {} = ...`",
+                                    ident.name
+                                )),
+                            );
+                        }
+                    } else {
+                        self.ctx.use_variable(&ident.name);
+                    }
+                } else {
+                    self.visit_expr(target);
+                }
+            }
+
+            ExprKind::CompoundAssign { target, value, .. } => {
                 self.visit_expr(target);
                 self.visit_expr(value);
             }
@@ -646,6 +691,14 @@ impl Visitor for LintVisitor<'_> {
             | ExprKind::Backward(e)
             | ExprKind::Resume(e) => {
                 self.visit_expr(e);
+            }
+
+            ExprKind::FStringLiteral { parts } => {
+                for part in parts {
+                    if let FStringPart::Expr(sub_expr) = part {
+                        self.visit_expr(sub_expr);
+                    }
+                }
             }
 
             _ => {}
@@ -801,6 +854,7 @@ impl Linter {
     /// Execute all lint checks on the given module.
     pub fn lint_module(&self, module: &Module) -> Vec<LintDiagnostic> {
         let mut visitor = LintVisitor::new(&self.config);
+        visitor.is_base_mode = module.syntax_profile != agam_ast::SyntaxProfile::Advance;
         visitor.visit_module(module);
         visitor.ctx.diagnostics
     }
@@ -943,6 +997,7 @@ mod tests {
                 doc_comments: vec![],
             }],
             doc_comments: vec![],
+            syntax_profile: agam_ast::SyntaxProfile::default(),
             span,
         };
 
@@ -957,6 +1012,93 @@ mod tests {
             diagnostics
                 .iter()
                 .any(|d| d.code == LintCode::UNUSED_VARIABLE && d.message.contains("unused_var"))
+        );
+    }
+
+    #[test]
+    fn test_fstring_interpolation_marks_variable_used() {
+        let linter = Linter::default();
+        let span = Span::dummy();
+        let func = FunctionDecl {
+            name: Ident::new("main", span),
+            generics: vec![],
+            params: vec![],
+            return_type: None,
+            body: Some(Block {
+                stmts: vec![Stmt {
+                    id: NodeId(2),
+                    span,
+                    kind: StmtKind::Let {
+                        pattern: agam_ast::pattern::Pattern {
+                            id: NodeId(3),
+                            span,
+                            kind: PatternKind::Identifier {
+                                name: Ident::new("avg", span),
+                                mutable: false,
+                            },
+                        },
+                        ty: None,
+                        value: Some(Expr {
+                            id: NodeId(4),
+                            span,
+                            kind: ExprKind::IntLiteral(85),
+                        }),
+                        mutable: false,
+                    },
+                }],
+                expr: Some(Box::new(Expr {
+                    id: NodeId(6),
+                    span,
+                    kind: ExprKind::Call {
+                        callee: Box::new(Expr {
+                            id: NodeId(7),
+                            span,
+                            kind: ExprKind::Identifier(Ident::new("print", span)),
+                        }),
+                        args: vec![Expr {
+                            id: NodeId(8),
+                            span,
+                            kind: ExprKind::FStringLiteral {
+                                parts: vec![
+                                    FStringPart::Literal("Average: ".into()),
+                                    FStringPart::Expr(Expr {
+                                        id: NodeId(9),
+                                        span,
+                                        kind: ExprKind::Identifier(Ident::new("avg", span)),
+                                    }),
+                                ],
+                            },
+                        }],
+                    },
+                })),
+                span,
+            }),
+            visibility: Visibility::Private,
+            is_async: false,
+            annotations: vec![],
+            span,
+        };
+
+        let module = Module {
+            id: NodeId(0),
+            declarations: vec![Decl {
+                id: NodeId(10),
+                span,
+                kind: DeclKind::Function(func),
+                attributes: vec![],
+                doc_comments: vec![],
+            }],
+            doc_comments: vec![],
+            syntax_profile: agam_ast::SyntaxProfile::BaseStatic,
+            span,
+        };
+
+        let diagnostics = linter.lint_module(&module);
+        assert!(
+            !diagnostics
+                .iter()
+                .any(|d| d.code == LintCode::UNUSED_VARIABLE && d.message.contains("avg")),
+            "f-string interpolation must mark `avg` as used: {diagnostics:?}"
         );
     }
 }

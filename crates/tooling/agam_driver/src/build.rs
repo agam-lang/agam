@@ -3300,8 +3300,8 @@ fn run_gui_app(file: &PathBuf, source: &str, verbose: bool) -> Result<i32, Strin
 
     // Step 1: Syntactic parsing and AST verification of the @ui script
     let source_id = agam_errors::SourceId(0);
-    let tokens = agam_lexer::tokenize(source, source_id);
-    let module = agam_parser::parse(tokens, source_id).map_err(|errs| {
+    let (tokens, syntax_mode) = agam_lexer::tokenize_with_mode(source, source_id);
+    let module = agam_parser::parse_with_mode(tokens, source_id, syntax_mode).map_err(|errs| {
         let mut msg = format!("Syntax error in GUI script {}:\n", file.display());
         for e in errs {
             msg.push_str(&format!("  - {}\n", e.message));

@@ -18,6 +18,7 @@ pub struct Parser {
     pos: usize,
     next_node_id: u32,
     errors: Vec<ParseError>,
+    syntax_profile: SyntaxProfile,
 }
 
 impl Parser {
@@ -27,6 +28,22 @@ impl Parser {
             pos: 0,
             next_node_id: 0,
             errors: Vec::new(),
+            syntax_profile: SyntaxProfile::BaseStatic,
+        }
+    }
+
+    pub fn new_with_mode(tokens: Vec<Token>, mode: agam_lexer::SyntaxMode) -> Self {
+        let syntax_profile = match mode {
+            agam_lexer::SyntaxMode::BaseStatic => SyntaxProfile::BaseStatic,
+            agam_lexer::SyntaxMode::BaseDynamic => SyntaxProfile::BaseDynamic,
+            agam_lexer::SyntaxMode::Advance => SyntaxProfile::Advance,
+        };
+        Self {
+            tokens,
+            pos: 0,
+            next_node_id: 0,
+            errors: Vec::new(),
+            syntax_profile,
         }
     }
 
@@ -278,6 +295,7 @@ impl Parser {
                 id: self.node_id(),
                 span: Span::new(source_id, 0, self.peek().span.end),
                 doc_comments: module_docs,
+                syntax_profile: self.syntax_profile,
                 declarations: decls,
             })
         } else {
@@ -1455,14 +1473,7 @@ impl Parser {
                     return_type = Some(Box::new(self.parse_type_expr()?));
                 }
 
-                let body = if self.peek_kind() == TokenKind::LBrace {
-                    let block = self.parse_block()?;
-                    Expr {
-                        id: self.node_id(),
-                        span: block.span,
-                        kind: ExprKind::BlockExpr(block),
-                    }
-                } else if self.eat(TokenKind::Colon) {
+                let body = if self.peek_kind() == TokenKind::LBrace || self.eat(TokenKind::Colon) {
                     let block = self.parse_block()?;
                     Expr {
                         id: self.node_id(),
@@ -1505,14 +1516,7 @@ impl Parser {
                     return_type = Some(Box::new(self.parse_type_expr()?));
                 }
 
-                let body = if self.peek_kind() == TokenKind::LBrace {
-                    let block = self.parse_block()?;
-                    Expr {
-                        id: self.node_id(),
-                        span: block.span,
-                        kind: ExprKind::BlockExpr(block),
-                    }
-                } else if self.eat(TokenKind::Colon) {
+                let body = if self.peek_kind() == TokenKind::LBrace || self.eat(TokenKind::Colon) {
                     let block = self.parse_block()?;
                     Expr {
                         id: self.node_id(),
