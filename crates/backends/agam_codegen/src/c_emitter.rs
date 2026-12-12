@@ -831,7 +831,17 @@ fn emit_instruction(
 
     match &instr.op {
         Op::ConstInt(val) => {
-            writeln!(out, "  {} {} = {};", result_ty.name(), v, val).unwrap();
+            if *val == i64::MIN {
+                writeln!(
+                    out,
+                    "  {} {} = (-9223372036854775807LL - 1);",
+                    result_ty.name(),
+                    v
+                )
+                .unwrap();
+            } else {
+                writeln!(out, "  {} {} = {};", result_ty.name(), v, val).unwrap();
+            }
         }
         Op::ConstFloat(val) => {
             let lit = if val.is_nan() {

@@ -135,13 +135,25 @@ fn test_primes() -> bool:
 fn main() -> i32:
     let b = true
     print(f"x={42} y={1.5} b={b}")
+    let neg: i64 = -42
+    let min_i64: i64 = -9223372036854775807 - 1
+    print(f"neg={neg} min={min_i64}")
     let s = "hello"
+    let empty = ""
+    let uni = "héllo 🚀"
     print(s.len())
+    print(empty.len())
+    print(uni.len())
+    print(f"{0.1}")
+    print(f"{0.3}")
     print(f"{1.5}")
     print(f"{100.0}")
     print(f"{1234567.0}")
+    print(f"{123456789.123}")
     print(f"{1e21}")
     print(f"{1e-7}")
+    print(f"{5e-324}")
+    print(f"{1.7976931348623157e308}")
     print(f"{0.1 + 0.2}")
     print(f"{0.0 / 0.0}")
     print(f"{1.0 / 0.0}")
@@ -206,6 +218,7 @@ fn main() -> i32:
             jit_out, c_out,
             "JIT vs C output mismatch:\nJIT:\n{jit_out}\nC:\n{c_out}"
         );
+        println!("PARITY_MATRIX_OUTPUT:\n{jit_out}");
         Ok(())
     }
 }

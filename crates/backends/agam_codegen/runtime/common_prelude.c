@@ -54,7 +54,13 @@ agam_str agam_float_to_str(double v) {
     return neg ? agam_strdup_literal("-0", 2) : agam_strdup_literal("0", 1);
   }
   char* buf = (char*)malloc(64);
-  snprintf(buf, 64, "%.17g", v);
+  const char* fmts[3] = {"%.15g", "%.16g", "%.17g"};
+  for (int i = 0; i < 3; i++) {
+    snprintf(buf, 64, fmts[i], v);
+    if (strtod(buf, NULL) == v) {
+      return buf;
+    }
+  }
   return buf;
 }
 

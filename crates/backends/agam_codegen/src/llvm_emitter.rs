@@ -551,7 +551,18 @@ fn analyze_function(
     for block in &func.blocks {
         for instr in &block.instructions {
             let inferred = match &instr.op {
-                Op::ConstInt(_) => LlvmType::default_int(),
+                Op::ConstInt(val) => infer_llvm_type_from_type_id(instr.ty)
+                    .filter(|t| matches!(t, LlvmType::Int(_)))
+                    .unwrap_or_else(|| {
+                        if *val < i64::from(i32::MIN) || *val > i64::from(i32::MAX) {
+                            LlvmType::Int(LlvmIntType {
+                                bits: 64,
+                                signed: true,
+                            })
+                        } else {
+                            LlvmType::default_int()
+                        }
+                    }),
                 Op::ConstFloat(_) => LlvmType::Float(LlvmFloatType::F64),
                 Op::ConstBool(_) => LlvmType::Bool,
                 Op::ConstString(_) => LlvmType::Str,
@@ -1779,7 +1790,10 @@ impl LlvmEmitter {
             self.register_external_decl("malloc", "declare i8* @malloc(i64)");
             self.register_external_decl("memcpy", "declare i8* @memcpy(i8*, i8*, i64)");
             self.register_external_decl("snprintf", "declare i32 @snprintf(i8*, i64, i8*, ...)");
+            self.register_external_decl("strtod", "declare double @strtod(i8*, i8**)");
             Some((
+                self.intern_string_constant("%.15g"),
+                self.intern_string_constant("%.16g"),
                 self.intern_string_constant("%.17g"),
                 self.intern_string_constant("NaN"),
                 self.intern_string_constant("inf"),
@@ -1854,7 +1868,9 @@ impl LlvmEmitter {
                  }\n\n",
             );
         }
-        if let Some((fmt_g, str_nan, str_inf, str_ninf, str_nzero, str_zero)) = float_fmt_ptrs {
+        if let Some((fmt_15, fmt_16, fmt_17, str_nan, str_inf, str_ninf, str_nzero, str_zero)) =
+            float_fmt_ptrs
+        {
             output.push_str(&format!(
                 "define i8* @agam_float_to_str(double %v) {{\n\
                  entry:\n\
@@ -1887,7 +1903,19 @@ impl LlvmEmitter {
                    ret i8* %b_z\n\
                  ret_finite:\n\
                    %buf = call i8* @malloc(i64 64)\n\
-                   %u_fin = call i32 (i8*, i64, i8*, ...) @snprintf(i8* %buf, i64 64, i8* {fmt_g}, double %v)\n\
+                   %u_15 = call i32 (i8*, i64, i8*, ...) @snprintf(i8* %buf, i64 64, i8* {fmt_15}, double %v)\n\
+                   %p_15 = call double @strtod(i8* %buf, i8** null)\n\
+                   %ok_15 = fcmp oeq double %p_15, %v\n\
+                   br i1 %ok_15, label %done_fin, label %try_16\n\
+                 try_16:\n\
+                   %u_16 = call i32 (i8*, i64, i8*, ...) @snprintf(i8* %buf, i64 64, i8* {fmt_16}, double %v)\n\
+                   %p_16 = call double @strtod(i8* %buf, i8** null)\n\
+                   %ok_16 = fcmp oeq double %p_16, %v\n\
+                   br i1 %ok_16, label %done_fin, label %try_17\n\
+                 try_17:\n\
+                   %u_17 = call i32 (i8*, i64, i8*, ...) @snprintf(i8* %buf, i64 64, i8* {fmt_17}, double %v)\n\
+                   br label %done_fin\n\
+                 done_fin:\n\
                    ret i8* %buf\n\
                  }}\n\n"
             ));

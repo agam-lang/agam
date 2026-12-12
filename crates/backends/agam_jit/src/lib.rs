@@ -4117,6 +4117,7 @@ extern "C" fn rt_free(value: *const c_char) {
 unsafe extern "C" {
     fn malloc(size: usize) -> *mut c_char;
     fn snprintf(s: *mut c_char, n: usize, format: *const c_char, ...) -> i32;
+    fn strtod(nptr: *const c_char, endptr: *mut *mut c_char) -> f64;
 }
 
 fn alloc_c_string_bytes(bytes: &[u8]) -> *const c_char {
@@ -4171,7 +4172,12 @@ extern "C" fn rt_float_to_str(value: f64) -> *const c_char {
         if buf.is_null() {
             return std::ptr::null();
         }
-        snprintf(buf, 64, c"%.17g".as_ptr(), value);
+        for fmt in [c"%.15g", c"%.16g", c"%.17g"] {
+            snprintf(buf, 64, fmt.as_ptr(), value);
+            if strtod(buf, std::ptr::null_mut()) == value {
+                return buf;
+            }
+        }
         buf
     }
 }

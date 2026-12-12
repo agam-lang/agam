@@ -97,6 +97,15 @@ pub fn run_escape_and_promote(
 }
 
 /// Determines if a TypeId requires destructor execution on stack drop.
+/// Returns `true` if `ty` is `Str`, which currently lacks an ownership tag
+/// distinguishing static literals from `malloc`-allocated strings.
+fn is_untagged_str_type(ty: TypeId) -> bool {
+    matches!(
+        agam_sema::types::builtin_type_by_id(ty),
+        Some(agam_sema::types::Type::Str)
+    )
+}
+
 /// Primitive scalars (Unit, Bool, Char, Int, UInt, Float, Never) are trivially droppable.
 /// Aggregates (Str, Structs, Enums, Tensors) require destruction.
 pub fn type_needs_destruction(ty: TypeId) -> bool {
@@ -315,7 +324,7 @@ pub fn rewrite_escape_and_promote(func: &mut MirFunction, purity: &CalleePurityI
     // emitted along post-dominating cleanup edges (join blocks, exit paths, and loop latches).
     let promotable_roots: Vec<ValueId> = arc_allocs
         .iter()
-        .filter(|(r, _)| !escaping_roots.contains(r))
+        .filter(|(r, (_, ty))| !escaping_roots.contains(r) && !is_untagged_str_type(*ty))
         .map(|(r, _)| *r)
         .collect();
 

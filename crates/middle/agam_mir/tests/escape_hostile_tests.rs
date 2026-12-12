@@ -1287,3 +1287,57 @@ fn test_hostile_loop_break_alloc_preserves_release() {
     );
     assert!(MirVerifier::verify_function(&func).is_ok());
 }
+
+#[test]
+fn test_hostile_str_arc_alloc_declines_promotion_keeps_release() {
+    // Straight-line non-escaping Str ArcAlloc:
+    // Until strings carry an ownership tag distinguishing static literals from malloc strings,
+    // escape.rs must NOT promote Str to StackDrop (which calls free).
+    let b0 = BlockId(0);
+    let v_alloc = ValueId(0);
+    let v_rel = ValueId(1);
+
+    let mut func = MirFunction {
+        name: "str_no_promote".into(),
+        generics: vec![],
+        params: vec![],
+        return_ty: TypeId(0),
+        entry: b0,
+        blocks: vec![BasicBlock {
+            id: b0,
+            instructions: vec![
+                Instruction {
+                    result: v_alloc,
+                    ty: TypeId(3), // Str
+                    op: Op::ArcAlloc {
+                        name: "s".into(),
+                        ty: TypeId(3),
+                    },
+                },
+                Instruction {
+                    result: v_rel,
+                    ty: TypeId(0),
+                    op: Op::ArcRelease { value: v_alloc },
+                },
+            ],
+            terminator: Terminator::ReturnVoid,
+        }],
+        target: Default::default(),
+        gpu_config: None,
+    };
+
+    let changed = escape::rewrite_escape_and_promote(&mut func, &CalleePurityInfo::default());
+    assert!(
+        !changed,
+        "Str ArcAlloc must decline promotion until strings carry an ownership tag"
+    );
+    assert!(matches!(
+        func.blocks[0].instructions[0].op,
+        Op::ArcAlloc { .. }
+    ));
+    assert!(matches!(
+        func.blocks[0].instructions[1].op,
+        Op::ArcRelease { .. }
+    ));
+    assert!(MirVerifier::verify_function(&func).is_ok());
+}
