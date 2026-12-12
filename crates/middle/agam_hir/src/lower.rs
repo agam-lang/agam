@@ -789,14 +789,23 @@ impl HirLowering {
                         },
                     )
                 }
-                None => (
-                    self.types.fresh_var(),
-                    HirExprKind::MethodCall {
-                        object: Box::new(self.lower_expr(object)),
-                        method: method.name.clone(),
-                        args: args.iter().map(|a| self.lower_expr(a)).collect(),
-                    },
-                ),
+                None => {
+                    let obj_hir = self.lower_expr(object);
+                    let args_hir: Vec<HirExpr> = args.iter().map(|a| self.lower_expr(a)).collect();
+                    let ret_ty = if method.name == "len" && args_hir.is_empty() {
+                        self.types.i64()
+                    } else {
+                        self.types.fresh_var()
+                    };
+                    (
+                        ret_ty,
+                        HirExprKind::MethodCall {
+                            object: Box::new(obj_hir),
+                            method: method.name.clone(),
+                            args: args_hir,
+                        },
+                    )
+                }
             },
 
             ExprKind::FieldAccess { object, field } => (
@@ -806,17 +815,31 @@ impl HirLowering {
                     field: field.name.clone(),
                 },
             ),
-            ExprKind::Index { object, index } => (
-                self.types.fresh_var(),
-                HirExprKind::Index {
-                    object: Box::new(self.lower_expr(object)),
-                    index: Box::new(self.lower_expr(index)),
-                },
-            ),
+            ExprKind::Index { object, index } => {
+                let obj_hir = self.lower_expr(object);
+                let idx_hir = self.lower_expr(index);
+                let elem_ty = match self.types.get(obj_hir.ty).clone() {
+                    agam_sema::types::Type::Slice(elem)
+                    | agam_sema::types::Type::Array { element: elem, .. } => elem,
+                    _ => self.types.fresh_var(),
+                };
+                (
+                    elem_ty,
+                    HirExprKind::Index {
+                        object: Box::new(obj_hir),
+                        index: Box::new(idx_hir),
+                    },
+                )
+            }
 
             ExprKind::Assign { target, value } => {
-                let target = self.lower_expr(target);
                 let value = self.lower_expr(value);
+                if let ExprKind::Identifier(ident) = &target.kind
+                    && self.lookup_local(&ident.name).is_none()
+                {
+                    self.bind_local(ident.name.clone(), value.ty);
+                }
+                let target = self.lower_expr(target);
                 (
                     target.ty,
                     HirExprKind::Assign {
@@ -851,10 +874,16 @@ impl HirLowering {
                 )
             }
 
-            ExprKind::ArrayLiteral(elems) => (
-                self.types.fresh_var(),
-                HirExprKind::Array(elems.iter().map(|e| self.lower_expr(e)).collect()),
-            ),
+            ExprKind::ArrayLiteral(elems) => {
+                let lowered_elems: Vec<HirExpr> =
+                    elems.iter().map(|e| self.lower_expr(e)).collect();
+                let elem_ty = lowered_elems
+                    .first()
+                    .map(|e| e.ty)
+                    .unwrap_or_else(|| self.types.i64());
+                let slice_ty = self.types.insert(agam_sema::types::Type::Slice(elem_ty));
+                (slice_ty, HirExprKind::Array(lowered_elems))
+            }
             ExprKind::TupleLiteral(elems) => (
                 self.types.unit(),
                 HirExprKind::Tuple(elems.iter().map(|e| self.lower_expr(e)).collect()),

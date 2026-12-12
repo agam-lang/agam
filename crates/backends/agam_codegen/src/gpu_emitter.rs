@@ -402,7 +402,12 @@ fn analyze_kernel_layout(func: &MirFunction) -> KernelLayout {
                     "i8*"
                 }
                 Op::ArcRetain { value } => layout.value_types.get(value).copied().unwrap_or("i64"),
-                Op::ArcRelease { .. } | Op::StackDrop { .. } => "i64",
+                Op::ArcRelease { .. }
+                | Op::StackDrop { .. }
+                | Op::ArrayAlloc { .. }
+                | Op::ArrayLen { .. }
+                | Op::BoundsCheck { .. }
+                | Op::EnsureUnique { .. } => "i64",
                 Op::StoreLocal { name, value } => {
                     let ty = layout
                         .value_types
@@ -815,7 +820,12 @@ fn emit_kernel_instruction(
                 default_value_for_ir(value_ty)
             );
         }
-        Op::ArcRelease { .. } | Op::StackDrop { .. } => {
+        Op::ArcRelease { .. }
+        | Op::StackDrop { .. }
+        | Op::ArrayAlloc { .. }
+        | Op::ArrayLen { .. }
+        | Op::BoundsCheck { .. }
+        | Op::EnsureUnique { .. } => {
             let result_ty = kernel_value_type(layout, ValueId(id));
             let _ = write!(
                 out,

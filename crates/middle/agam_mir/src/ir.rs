@@ -117,6 +117,19 @@ pub enum Op {
     /// Runs the non-ARC destructor for a promoted stack object.
     StackDrop { value: ValueId },
 
+    /// Allocate a refcounted heap array/list `{ refcount, len, cap, data }`.
+    ArrayAlloc {
+        elem_ty: TypeId,
+        len: ValueId,
+        cap: ValueId,
+    },
+    /// Load the element length (`i64`) of an array/list handle.
+    ArrayLen { object: ValueId },
+    /// Trap via `agam_bounds_panic(index, len)` if `(u64)index >= (u64)len`.
+    BoundsCheck { index: ValueId, len: ValueId },
+    /// Copy-on-write uniqueness check for an array/list handle; returns unique handle.
+    EnsureUnique { object: ValueId, elem_ty: TypeId },
+
     /// Field access.
     GetField { object: ValueId, field: String },
     /// Array/tuple index.

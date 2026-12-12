@@ -72,6 +72,55 @@ agam_int agam_str_len(agam_str s) {
   return s ? (agam_int)strlen(s) : 0;
 }
 
+typedef struct AgamArray {
+  uint64_t refcount;
+  int64_t len;
+  int64_t cap;
+  int64_t* data;
+} AgamArray;
+
+void* agam_array_alloc(int64_t len, int64_t cap) {
+  AgamArray* a = (AgamArray*)malloc(sizeof(AgamArray));
+  a->refcount = 1;
+  a->len = len;
+  a->cap = cap < len ? len : cap;
+  size_t alloc_elems = (size_t)(a->cap > 0 ? a->cap : 1);
+  a->data = (int64_t*)calloc(alloc_elems, sizeof(int64_t));
+  return (void*)a;
+}
+
+int64_t agam_array_len(void* ptr) {
+  return ptr ? ((AgamArray*)ptr)->len : 0;
+}
+
+void agam_bounds_panic(int64_t idx, int64_t len) {
+  fprintf(stderr, "panic: index out of bounds: index %lld out of range for length %lld\n",
+          (long long)idx, (long long)len);
+  fflush(stderr);
+  abort();
+}
+
+void* agam_array_ensure_unique(void* ptr) {
+  AgamArray* a = (AgamArray*)ptr;
+  if (!a || a->refcount <= 1) {
+    return ptr;
+  }
+  a->refcount -= 1;
+  AgamArray* copy = (AgamArray*)agam_array_alloc(a->len, a->cap);
+  if (a->len > 0) {
+    memcpy(copy->data, a->data, (size_t)a->len * sizeof(int64_t));
+  }
+  return (void*)copy;
+}
+
+void* agam_array_retain(void* ptr) {
+  AgamArray* a = (AgamArray*)ptr;
+  if (a) {
+    a->refcount += 1;
+  }
+  return ptr;
+}
+
 typedef struct AgamTensor {
   agam_int rows;
   agam_int cols;

@@ -731,6 +731,13 @@ const RT_INT_TO_STR: &str = "__agam_jit_int_to_str";
 const RT_FLOAT_TO_STR: &str = "__agam_jit_float_to_str";
 const RT_BOOL_TO_STR: &str = "__agam_jit_bool_to_str";
 const RT_STR_LEN: &str = "__agam_jit_str_len";
+const RT_ARRAY_ALLOC: &str = "__agam_jit_array_alloc";
+const RT_ARRAY_LEN: &str = "__agam_jit_array_len";
+const RT_BOUNDS_PANIC: &str = "__agam_jit_bounds_panic";
+const RT_ARRAY_ENSURE_UNIQUE: &str = "__agam_jit_array_ensure_unique";
+const RT_ARRAY_RETAIN: &str = "__agam_jit_array_retain";
+const RT_ARRAY_GET: &str = "__agam_jit_array_get";
+const RT_ARRAY_SET: &str = "__agam_jit_array_set";
 const MAX_CALL_CACHE_ARGS: usize = 4;
 const DEFAULT_CALL_CACHE_CAPACITY: usize = 256;
 const DEFAULT_CALL_CACHE_WARMUP: u64 = 32;
@@ -1073,7 +1080,21 @@ impl AgamJit {
                 builder.def_var(var, zero);
                 Ok(default_value(builder, result_ty, pointer_type))
             }
-            Op::ArcRetain { value } => lookup_value(values, *value),
+            Op::ArcRetain { value } => {
+                let source = lookup_value(values, *value)?;
+                if value_type(layout, *value) == JitType::OpaquePtr {
+                    let fn_id = self.runtime_func_id(
+                        RT_ARRAY_RETAIN,
+                        &[JitType::OpaquePtr],
+                        Some(JitType::OpaquePtr),
+                    )?;
+                    let fn_ref = self.module.declare_func_in_func(fn_id, builder.func);
+                    let call_inst = builder.ins().call(fn_ref, &[source]);
+                    Ok(builder.inst_results(call_inst)[0])
+                } else {
+                    Ok(source)
+                }
+            }
             Op::ArcRelease { .. } => Ok(default_value(builder, result_ty, pointer_type)),
             Op::StackDrop { value } => {
                 let val_ty = value_type(layout, *value);
@@ -1298,10 +1319,190 @@ impl AgamJit {
                 let bits = mask_low_bits(builder, shifted, slot.width_bits);
                 enum_bits_to_payload_value(builder, bits, result_ty, mem_flags, pointer_type)
             }
-            Op::GetIndex { object, .. } => lookup_value(values, *object),
-            Op::StoreIndex { .. } => Err(
-                "indexed aggregate stores are not yet supported by the Cranelift JIT slice".into(),
-            ),
+            Op::GetIndex { object, index } => {
+                let obj = lookup_value(values, *object)?;
+                if value_type(layout, *object) == JitType::OpaquePtr {
+                    let idx_ty = value_type(layout, *index);
+                    let i64_ty = JitType::Int {
+                        bits: 64,
+                        signed: true,
+                    };
+                    let idx64 = self.coerce_value(
+                        builder,
+                        lookup_value(values, *index)?,
+                        idx_ty,
+                        i64_ty,
+                        mem_flags,
+                    )?;
+                    let fn_id = self.runtime_func_id(
+                        RT_ARRAY_GET,
+                        &[JitType::OpaquePtr, i64_ty],
+                        Some(i64_ty),
+                    )?;
+                    let fn_ref = self.module.declare_func_in_func(fn_id, builder.func);
+                    let call_inst = builder.ins().call(fn_ref, &[obj, idx64]);
+                    let raw64 = builder.inst_results(call_inst)[0];
+                    if result_ty == JitType::Float64 {
+                        Ok(builder.ins().bitcast(
+                            types::F64,
+                            cranelift_codegen::ir::MemFlags::new(),
+                            raw64,
+                        ))
+                    } else if result_ty == JitType::Float32 {
+                        let tmp32 = builder.ins().ireduce(types::I32, raw64);
+                        Ok(builder.ins().bitcast(
+                            types::F32,
+                            cranelift_codegen::ir::MemFlags::new(),
+                            tmp32,
+                        ))
+                    } else {
+                        self.coerce_value(builder, raw64, i64_ty, result_ty, mem_flags)
+                    }
+                } else {
+                    Ok(obj)
+                }
+            }
+            Op::StoreIndex {
+                object,
+                index,
+                value,
+            } => {
+                let obj = lookup_value(values, *object)?;
+                if value_type(layout, *object) == JitType::OpaquePtr {
+                    let idx_ty = value_type(layout, *index);
+                    let val_ty = value_type(layout, *value);
+                    let i64_ty = JitType::Int {
+                        bits: 64,
+                        signed: true,
+                    };
+                    let idx64 = self.coerce_value(
+                        builder,
+                        lookup_value(values, *index)?,
+                        idx_ty,
+                        i64_ty,
+                        mem_flags,
+                    )?;
+                    let raw_val = lookup_value(values, *value)?;
+                    let val64 = if val_ty == JitType::Float64 {
+                        builder.ins().bitcast(
+                            types::I64,
+                            cranelift_codegen::ir::MemFlags::new(),
+                            raw_val,
+                        )
+                    } else if val_ty == JitType::Float32 {
+                        let b32 = builder.ins().bitcast(
+                            types::I32,
+                            cranelift_codegen::ir::MemFlags::new(),
+                            raw_val,
+                        );
+                        builder.ins().uextend(types::I64, b32)
+                    } else {
+                        self.coerce_value(builder, raw_val, val_ty, i64_ty, mem_flags)?
+                    };
+                    let fn_id = self.runtime_func_id(
+                        RT_ARRAY_SET,
+                        &[JitType::OpaquePtr, i64_ty, i64_ty],
+                        None,
+                    )?;
+                    let fn_ref = self.module.declare_func_in_func(fn_id, builder.func);
+                    builder.ins().call(fn_ref, &[obj, idx64, val64]);
+                    Ok(raw_val)
+                } else {
+                    Err(
+                        "indexed aggregate stores are not yet supported by the Cranelift JIT slice"
+                            .into(),
+                    )
+                }
+            }
+            Op::ArrayAlloc { len, cap, .. } => {
+                let i64_ty = JitType::Int {
+                    bits: 64,
+                    signed: true,
+                };
+                let len64 = self.coerce_value(
+                    builder,
+                    lookup_value(values, *len)?,
+                    value_type(layout, *len),
+                    i64_ty,
+                    mem_flags,
+                )?;
+                let cap64 = self.coerce_value(
+                    builder,
+                    lookup_value(values, *cap)?,
+                    value_type(layout, *cap),
+                    i64_ty,
+                    mem_flags,
+                )?;
+                let fn_id = self.runtime_func_id(
+                    RT_ARRAY_ALLOC,
+                    &[i64_ty, i64_ty],
+                    Some(JitType::OpaquePtr),
+                )?;
+                let fn_ref = self.module.declare_func_in_func(fn_id, builder.func);
+                let call_inst = builder.ins().call(fn_ref, &[len64, cap64]);
+                Ok(builder.inst_results(call_inst)[0])
+            }
+            Op::ArrayLen { object } => {
+                let i64_ty = JitType::Int {
+                    bits: 64,
+                    signed: true,
+                };
+                let obj = lookup_value(values, *object)?;
+                let fn_id =
+                    self.runtime_func_id(RT_ARRAY_LEN, &[JitType::OpaquePtr], Some(i64_ty))?;
+                let fn_ref = self.module.declare_func_in_func(fn_id, builder.func);
+                let call_inst = builder.ins().call(fn_ref, &[obj]);
+                let len64 = builder.inst_results(call_inst)[0];
+                self.coerce_value(builder, len64, i64_ty, result_ty, mem_flags)
+            }
+            Op::BoundsCheck { index, len } => {
+                let i64_ty = JitType::Int {
+                    bits: 64,
+                    signed: true,
+                };
+                let idx64 = self.coerce_value(
+                    builder,
+                    lookup_value(values, *index)?,
+                    value_type(layout, *index),
+                    i64_ty,
+                    mem_flags,
+                )?;
+                let len64 = self.coerce_value(
+                    builder,
+                    lookup_value(values, *len)?,
+                    value_type(layout, *len),
+                    i64_ty,
+                    mem_flags,
+                )?;
+                let oob = builder
+                    .ins()
+                    .icmp(IntCC::UnsignedGreaterThanOrEqual, idx64, len64);
+                let oob_block = builder.create_block();
+                let ok_block = builder.create_block();
+                builder.ins().brif(oob, oob_block, &[], ok_block, &[]);
+
+                builder.switch_to_block(oob_block);
+                builder.seal_block(oob_block);
+                let fn_id = self.runtime_func_id(RT_BOUNDS_PANIC, &[i64_ty, i64_ty], None)?;
+                let fn_ref = self.module.declare_func_in_func(fn_id, builder.func);
+                builder.ins().call(fn_ref, &[idx64, len64]);
+                builder.ins().jump(ok_block, &[]);
+
+                builder.switch_to_block(ok_block);
+                builder.seal_block(ok_block);
+                Ok(default_value(builder, result_ty, pointer_type))
+            }
+            Op::EnsureUnique { object, .. } => {
+                let obj = lookup_value(values, *object)?;
+                let fn_id = self.runtime_func_id(
+                    RT_ARRAY_ENSURE_UNIQUE,
+                    &[JitType::OpaquePtr],
+                    Some(JitType::OpaquePtr),
+                )?;
+                let fn_ref = self.module.declare_func_in_func(fn_id, builder.func);
+                let call_inst = builder.ins().call(fn_ref, &[obj]);
+                Ok(builder.inst_results(call_inst)[0])
+            }
             Op::Phi(_) => {
                 Err("MIR phi nodes are not yet supported by the Cranelift JIT slice".into())
             }
@@ -2164,6 +2365,13 @@ fn register_runtime_symbols(builder: &mut JITBuilder) {
     builder.symbol(RT_FLOAT_TO_STR, rt_float_to_str as *const u8);
     builder.symbol(RT_BOOL_TO_STR, rt_bool_to_str as *const u8);
     builder.symbol(RT_STR_LEN, rt_str_len as *const u8);
+    builder.symbol(RT_ARRAY_ALLOC, rt_array_alloc as *const u8);
+    builder.symbol(RT_ARRAY_LEN, rt_array_len as *const u8);
+    builder.symbol(RT_BOUNDS_PANIC, rt_bounds_panic as *const u8);
+    builder.symbol(RT_ARRAY_ENSURE_UNIQUE, rt_array_ensure_unique as *const u8);
+    builder.symbol(RT_ARRAY_RETAIN, rt_array_retain as *const u8);
+    builder.symbol(RT_ARRAY_GET, rt_array_get as *const u8);
+    builder.symbol(RT_ARRAY_SET, rt_array_set as *const u8);
 }
 
 fn jit_value_to_exit_code(value: JitValue) -> Result<i32, String> {
@@ -2628,6 +2836,9 @@ fn analyze_function(func: &MirFunction, return_types: &HashMap<String, JitType>)
                     let ty = if let Some(slots) = layout.enum_payload_slots.get(value).cloned() {
                         layout.local_enum_payload_slots.insert(name.clone(), slots);
                         enum_pack_type()
+                    } else if value_type(&layout, *value) == JitType::OpaquePtr {
+                        layout.local_enum_payload_slots.remove(name);
+                        JitType::OpaquePtr
                     } else {
                         layout.local_enum_payload_slots.remove(name);
                         layout
@@ -2641,11 +2852,16 @@ fn analyze_function(func: &MirFunction, return_types: &HashMap<String, JitType>)
                     ty
                 }
                 Op::Alloca { name, ty } | Op::ArcAlloc { name, ty } => {
-                    let ty = infer_jit_type_from_type_id(*ty).unwrap_or(JitType::Int {
-                        bits: 32,
-                        signed: true,
-                    });
-                    layout.local_types.entry(name.clone()).or_insert(ty);
+                    let ty = layout
+                        .local_types
+                        .get(name)
+                        .copied()
+                        .or_else(|| infer_jit_type_from_type_id(*ty))
+                        .unwrap_or(JitType::Int {
+                            bits: 32,
+                            signed: true,
+                        });
+                    layout.local_types.insert(name.clone(), ty);
                     layout.local_struct_names.insert(name.clone(), name.clone());
                     layout.value_struct_names.insert(instr.result, name.clone());
                     JitType::Unit
@@ -2656,7 +2872,14 @@ fn analyze_function(func: &MirFunction, return_types: &HashMap<String, JitType>)
                     }
                     value_type(&layout, *value)
                 }
-                Op::ArcRelease { .. } | Op::StackDrop { .. } => JitType::Unit,
+                Op::ArcRelease { .. } | Op::StackDrop { .. } | Op::BoundsCheck { .. } => {
+                    JitType::Unit
+                }
+                Op::ArrayAlloc { .. } | Op::EnsureUnique { .. } => JitType::OpaquePtr,
+                Op::ArrayLen { .. } => JitType::Int {
+                    bits: 64,
+                    signed: true,
+                },
                 Op::StoreIndex { value, .. } => value_type(&layout, *value),
                 Op::GetField { .. } => {
                     infer_jit_type_from_type_id(instr.ty).unwrap_or(JitType::Int {
@@ -2664,7 +2887,8 @@ fn analyze_function(func: &MirFunction, return_types: &HashMap<String, JitType>)
                         signed: false,
                     })
                 }
-                Op::GetIndex { object, .. } => value_type(&layout, *object),
+                Op::GetIndex { object, .. } => infer_jit_type_from_type_id(instr.ty)
+                    .unwrap_or_else(|| value_type(&layout, *object)),
                 Op::Phi(entries) => {
                     if let Some((_, v)) = entries
                         .iter()
@@ -4191,6 +4415,83 @@ extern "C" fn rt_str_len(value: *const c_char) -> i64 {
         return 0;
     }
     unsafe { CStr::from_ptr(value) }.to_bytes().len() as i64
+}
+
+#[repr(C)]
+struct JitArrayHeader {
+    refcount: u64,
+    len: i64,
+    cap: i64,
+    data: *mut i64,
+}
+
+extern "C" fn rt_array_alloc(len: i64, cap: i64) -> *mut JitArrayHeader {
+    let eff_cap = cap.max(len);
+    let data_vec = vec![0i64; eff_cap.max(1) as usize].into_boxed_slice();
+    let data_ptr = Box::into_raw(data_vec) as *mut i64;
+    let hdr = Box::new(JitArrayHeader {
+        refcount: 1,
+        len,
+        cap: eff_cap,
+        data: data_ptr,
+    });
+    Box::into_raw(hdr)
+}
+
+extern "C" fn rt_array_len(ptr: *const JitArrayHeader) -> i64 {
+    if ptr.is_null() {
+        0
+    } else {
+        unsafe { (*ptr).len }
+    }
+}
+
+extern "C" fn rt_bounds_panic(idx: i64, len: i64) {
+    eprintln!("panic: index out of bounds: index {idx} out of range for length {len}");
+    std::process::abort();
+}
+
+extern "C" fn rt_array_retain(ptr: *mut JitArrayHeader) -> *mut JitArrayHeader {
+    if !ptr.is_null() {
+        unsafe {
+            (*ptr).refcount += 1;
+        }
+    }
+    ptr
+}
+
+extern "C" fn rt_array_ensure_unique(ptr: *mut JitArrayHeader) -> *mut JitArrayHeader {
+    if ptr.is_null() {
+        return ptr;
+    }
+    unsafe {
+        if (*ptr).refcount <= 1 {
+            return ptr;
+        }
+        (*ptr).refcount -= 1;
+        let len = (*ptr).len;
+        let cap = (*ptr).cap;
+        let new_hdr = rt_array_alloc(len, cap);
+        if len > 0 {
+            std::ptr::copy_nonoverlapping((*ptr).data, (*new_hdr).data, len as usize);
+        }
+        new_hdr
+    }
+}
+
+extern "C" fn rt_array_get(ptr: *const JitArrayHeader, idx: i64) -> i64 {
+    if ptr.is_null() {
+        return 0;
+    }
+    unsafe { *(*ptr).data.add(idx as usize) }
+}
+
+extern "C" fn rt_array_set(ptr: *mut JitArrayHeader, idx: i64, val: i64) {
+    if !ptr.is_null() {
+        unsafe {
+            *(*ptr).data.add(idx as usize) = val;
+        }
+    }
 }
 
 fn emit_runtime_output(fragment: &str) {

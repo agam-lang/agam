@@ -68,8 +68,8 @@ fn array_ops() -> i32:
         let mir = parse_and_lower_mir(src);
         let c_code = emit_c(&mir);
         assert!(
-            c_code.contains("((agam_int*)__v"),
-            "must emit C pointer indexed store/load"
+            c_code.contains("((AgamArray*)__v") && c_code.contains("->data["),
+            "must emit C AgamArray data indexed store/load"
         );
     }
 

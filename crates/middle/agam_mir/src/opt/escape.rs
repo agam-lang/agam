@@ -97,12 +97,16 @@ pub fn run_escape_and_promote(
 }
 
 /// Determines if a TypeId requires destructor execution on stack drop.
-/// Returns `true` if `ty` is `Str`, which currently lacks an ownership tag
-/// distinguishing static literals from `malloc`-allocated strings.
+/// Returns `true` if `ty` is `Str` or an array/slice type, which must not be
+/// stack-promoted until tagged string ownership and element-wise drops land.
 fn is_untagged_str_type(ty: TypeId) -> bool {
     matches!(
         agam_sema::types::builtin_type_by_id(ty),
-        Some(agam_sema::types::Type::Str)
+        Some(
+            agam_sema::types::Type::Str
+                | agam_sema::types::Type::Array { .. }
+                | agam_sema::types::Type::Slice(_)
+        )
     )
 }
 

@@ -275,10 +275,23 @@ impl TypeChecker {
                 let elem_ty = self.types.fresh_var();
                 for e in elems {
                     let t = self.infer_expr(e);
+                    if matches!(
+                        self.types.get(t),
+                        Type::Str
+                            | Type::Named(_)
+                            | Type::Array { .. }
+                            | Type::Slice(_)
+                            | Type::Tuple(_)
+                    ) {
+                        self.errors.push(TypeError {
+                            message: "non-scalar array elements (strings, structs, nested arrays) are not yet supported".into(),
+                            span: e.span,
+                        });
+                    }
                     self.engine
                         .constrain(elem_ty, t, "array elements must have same type");
                 }
-                self.types.fresh_var() // Array<elem_ty> — full generic support later
+                self.types.insert(Type::Slice(elem_ty))
             }
 
             ExprKind::TupleLiteral(elems) => {
@@ -400,6 +413,12 @@ impl TypeChecker {
                     }
                     return builtin.return_type(&mut self.types);
                 }
+                if let ExprKind::MethodCall { method, .. } = &expr.kind
+                    && method.name == "len"
+                    && args.is_empty()
+                {
+                    return self.types.i64();
+                }
                 self.types.fresh_var()
             }
 
@@ -409,9 +428,12 @@ impl TypeChecker {
                 self.types.fresh_var()
             }
             ExprKind::Index { object, index } => {
-                self.infer_expr(object);
-                self.infer_expr(index);
-                self.types.fresh_var()
+                let obj_ty = self.infer_expr(object);
+                let _idx_ty = self.infer_expr(index);
+                match self.types.get(obj_ty).clone() {
+                    Type::Slice(elem) | Type::Array { element: elem, .. } => elem,
+                    _ => self.types.fresh_var(),
+                }
             }
 
             // ── Assignment ──

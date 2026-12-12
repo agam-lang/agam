@@ -566,6 +566,9 @@ fn instruction_uses(instr: &Instruction) -> Vec<ValueId> {
         Op::ArcRetain { value } | Op::ArcRelease { value } | Op::StackDrop { value } => {
             vec![*value]
         }
+        Op::ArrayAlloc { len, cap, .. } => vec![*len, *cap],
+        Op::ArrayLen { object } | Op::EnsureUnique { object, .. } => vec![*object],
+        Op::BoundsCheck { index, len } => vec![*index, *len],
         Op::GetField { object, .. } => vec![*object],
         Op::GetIndex { object, index } => vec![*object, *index],
         Op::Phi(entries) => entries.iter().map(|(_, v)| *v).collect(),

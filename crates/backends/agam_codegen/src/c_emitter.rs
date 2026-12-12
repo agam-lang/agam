@@ -236,7 +236,7 @@ fn analyze_function(func: &MirFunction, return_types: &HashMap<String, CType>) -
                     .unwrap_or(CType::Int),
                 Op::StoreLocal { name, value } => {
                     let value_ty = value_type(&layout, *value);
-                    let ty = if matches!(value_ty, CType::Enum | CType::Struct) {
+                    let ty = if matches!(value_ty, CType::Enum | CType::Struct | CType::OpaquePtr) {
                         value_ty
                     } else {
                         layout
@@ -263,8 +263,11 @@ fn analyze_function(func: &MirFunction, return_types: &HashMap<String, CType>) -
                 Op::ArcRetain { value } => value_type(&layout, *value),
                 Op::ArcRelease { .. } => CType::Int,
                 Op::StackDrop { .. } => CType::Int,
+                Op::ArrayAlloc { .. } | Op::EnsureUnique { .. } => CType::OpaquePtr,
+                Op::ArrayLen { .. } | Op::BoundsCheck { .. } => CType::Int,
                 Op::GetField { object, .. } => value_type(&layout, *object),
-                Op::GetIndex { object, .. } => value_type(&layout, *object),
+                Op::GetIndex { object, .. } => infer_ctype_from_type_id(instr.ty)
+                    .unwrap_or_else(|| value_type(&layout, *object)),
                 Op::Phi(entries) => entries
                     .iter()
                     .map(|(_, value)| value_type(&layout, *value))
@@ -787,6 +790,34 @@ fn emit_function(
         .unwrap();
     }
 
+    // Declare locals that are written via StoreLocal without an explicit Alloca/ArcAlloc
+    // (e.g. implicit declarations in @lang.base).
+    let mut declared_locals: HashSet<String> = func.params.iter().map(|p| p.name.clone()).collect();
+    for block in &func.blocks {
+        for instr in &block.instructions {
+            if let Op::Alloca { name, .. } | Op::ArcAlloc { name, .. } = &instr.op {
+                declared_locals.insert(name.clone());
+            }
+        }
+    }
+    let mut extra_locals: Vec<&String> = layout
+        .local_types
+        .keys()
+        .filter(|name| !declared_locals.contains(*name))
+        .collect();
+    extra_locals.sort();
+    for name in extra_locals {
+        let local_ty = layout.local_types.get(name).copied().unwrap_or(CType::Int);
+        writeln!(
+            out,
+            "  {} {} = {};",
+            local_ty.name(),
+            mangle_local(name),
+            local_ty.default_value()
+        )
+        .unwrap();
+    }
+
     // Emit all basic blocks
     for block in &func.blocks {
         emit_block(
@@ -985,7 +1016,12 @@ fn emit_instruction(
             .unwrap();
         }
         Op::StoreLocal { name, value } => {
-            writeln!(out, "  {} = __v{};", mangle_local(name), value.0).unwrap();
+            let local_ty = layout.local_types.get(name).copied().unwrap_or(CType::Int);
+            if local_ty == CType::OpaquePtr {
+                writeln!(out, "  {} = (void*)__v{};", mangle_local(name), value.0).unwrap();
+            } else {
+                writeln!(out, "  {} = __v{};", mangle_local(name), value.0).unwrap();
+            }
             writeln!(out, "  {} {} = __v{};", result_ty.name(), v, value.0).unwrap();
         }
         Op::StoreIndex {
@@ -993,12 +1029,30 @@ fn emit_instruction(
             index,
             value,
         } => {
-            writeln!(
-                out,
-                "  ((agam_int*)__v{})[__v{}] = (agam_int)__v{};",
-                object.0, index.0, value.0
-            )
-            .unwrap();
+            if value_type(layout, *object) == CType::OpaquePtr {
+                if value_type(layout, *value) == CType::Float {
+                    writeln!(
+                        out,
+                        "  memcpy(&((AgamArray*)__v{})->data[__v{}], &__v{}, sizeof(double));",
+                        object.0, index.0, value.0
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(
+                        out,
+                        "  ((AgamArray*)__v{})->data[__v{}] = (int64_t)__v{};",
+                        object.0, index.0, value.0
+                    )
+                    .unwrap();
+                }
+            } else {
+                writeln!(
+                    out,
+                    "  ((agam_int*)__v{})[__v{}] = (agam_int)__v{};",
+                    object.0, index.0, value.0
+                )
+                .unwrap();
+            }
             writeln!(out, "  {} {} = __v{};", result_ty.name(), v, value.0).unwrap();
         }
         Op::Alloca { name, .. } | Op::ArcAlloc { name, .. } => {
@@ -1021,7 +1075,17 @@ fn emit_instruction(
             .unwrap();
         }
         Op::ArcRetain { value } => {
-            let _ = writeln!(out, "  {} {} = __v{};", result_ty.name(), v, value.0);
+            if value_type(layout, *value) == CType::OpaquePtr {
+                let _ = writeln!(
+                    out,
+                    "  {} {} = agam_array_retain((void*)__v{});",
+                    result_ty.name(),
+                    v,
+                    value.0
+                );
+            } else {
+                let _ = writeln!(out, "  {} {} = __v{};", result_ty.name(), v, value.0);
+            }
         }
         Op::ArcRelease { .. } => {
             let _ = writeln!(
@@ -1081,14 +1145,72 @@ fn emit_instruction(
             .unwrap();
         }
         Op::GetIndex { object, index } => {
+            if value_type(layout, *object) == CType::OpaquePtr {
+                if result_ty == CType::Float {
+                    writeln!(out, "  agam_float {} = 0.0;", v).unwrap();
+                    writeln!(
+                        out,
+                        "  memcpy(&{}, &((AgamArray*)__v{})->data[__v{}], sizeof(double));",
+                        v, object.0, index.0
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(
+                        out,
+                        "  {} {} = ({})(((AgamArray*)__v{})->data[__v{}]);",
+                        result_ty.name(),
+                        v,
+                        result_ty.name(),
+                        object.0,
+                        index.0
+                    )
+                    .unwrap();
+                }
+            } else {
+                writeln!(
+                    out,
+                    "  {} {} = ({})(((agam_int*)__v{})[__v{}]);",
+                    result_ty.name(),
+                    v,
+                    result_ty.name(),
+                    object.0,
+                    index.0
+                )
+                .unwrap();
+            }
+        }
+        Op::ArrayAlloc { len, cap, .. } => {
             writeln!(
                 out,
-                "  {} {} = ({})(((agam_int*)__v{})[__v{}]);",
+                "  void* {} = agam_array_alloc((int64_t)__v{}, (int64_t)__v{});",
+                v, len.0, cap.0
+            )
+            .unwrap();
+        }
+        Op::ArrayLen { object } => {
+            writeln!(
+                out,
+                "  {} {} = (agam_int)agam_array_len((void*)__v{});",
                 result_ty.name(),
                 v,
-                result_ty.name(),
-                object.0,
-                index.0
+                object.0
+            )
+            .unwrap();
+        }
+        Op::BoundsCheck { index, len } => {
+            writeln!(
+                out,
+                "  if ((uint64_t)__v{} >= (uint64_t)__v{}) agam_bounds_panic((int64_t)__v{}, (int64_t)__v{});",
+                index.0, len.0, index.0, len.0
+            )
+            .unwrap();
+            writeln!(out, "  {} {} = 0;", result_ty.name(), v).unwrap();
+        }
+        Op::EnsureUnique { object, .. } => {
+            writeln!(
+                out,
+                "  void* {} = agam_array_ensure_unique((void*)__v{});",
+                v, object.0
             )
             .unwrap();
         }

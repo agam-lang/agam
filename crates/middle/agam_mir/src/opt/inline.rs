@@ -320,6 +320,22 @@ fn remap_op(
         Op::StackDrop { value } => Op::StackDrop {
             value: remap_value(*value, value_map),
         },
+        Op::ArrayAlloc { elem_ty, len, cap } => Op::ArrayAlloc {
+            elem_ty: *elem_ty,
+            len: remap_value(*len, value_map),
+            cap: remap_value(*cap, value_map),
+        },
+        Op::ArrayLen { object } => Op::ArrayLen {
+            object: remap_value(*object, value_map),
+        },
+        Op::BoundsCheck { index, len } => Op::BoundsCheck {
+            index: remap_value(*index, value_map),
+            len: remap_value(*len, value_map),
+        },
+        Op::EnsureUnique { object, elem_ty } => Op::EnsureUnique {
+            object: remap_value(*object, value_map),
+            elem_ty: *elem_ty,
+        },
         Op::GetField { object, field } => Op::GetField {
             object: remap_value(*object, value_map),
             field: field.clone(),

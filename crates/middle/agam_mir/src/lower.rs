@@ -30,6 +30,10 @@ pub struct MirLowering {
     known_methods: std::collections::HashMap<String, String>,
     /// Local variable aliases tracking function and lambda assignments (e.g. "f" -> "__lambda_0").
     var_aliases: std::collections::HashMap<String, String>,
+    /// Tracks array local variables -> element TypeId.
+    array_locals: std::collections::HashMap<String, TypeId>,
+    /// Tracks array SSA values -> element TypeId.
+    array_values: std::collections::HashMap<ValueId, TypeId>,
     loop_stack: Vec<LoopContext>,
 }
 
@@ -45,6 +49,8 @@ impl MirLowering {
             variant_tags: std::collections::HashMap::new(),
             known_methods: std::collections::HashMap::new(),
             var_aliases: std::collections::HashMap::new(),
+            array_locals: std::collections::HashMap::new(),
+            array_values: std::collections::HashMap::new(),
             loop_stack: Vec::new(),
         }
     }
@@ -60,6 +66,8 @@ impl MirLowering {
             variant_tags: std::collections::HashMap::new(),
             known_methods: std::collections::HashMap::new(),
             var_aliases: std::collections::HashMap::new(),
+            array_locals: std::collections::HashMap::new(),
+            array_values: std::collections::HashMap::new(),
             loop_stack: Vec::new(),
         }
     }
@@ -168,6 +176,8 @@ impl MirLowering {
         self.blocks.clear();
         self.current_instrs.clear();
         self.var_aliases.clear();
+        self.array_locals.clear();
+        self.array_values.clear();
         self.loop_stack.clear();
 
         let entry = self.fresh_block();
@@ -233,8 +243,14 @@ impl MirLowering {
                     },
                 );
                 if let Some(val_expr) = value {
-                    let val = self.lower_expr(val_expr);
-                    if let HirExprKind::Var(target) = &val_expr.kind {
+                    let mut val = self.lower_expr(val_expr);
+                    if let Some(&elem_ty) = self.array_values.get(&val) {
+                        if matches!(val_expr.kind, HirExprKind::Var(_)) {
+                            val = self.emit(*ty, Op::ArcRetain { value: val });
+                            self.array_values.insert(val, elem_ty);
+                        }
+                        self.array_locals.insert(name.clone(), elem_ty);
+                    } else if let HirExprKind::Var(target) = &val_expr.kind {
                         let resolved = self
                             .var_aliases
                             .get(target)
@@ -353,7 +369,13 @@ impl MirLowering {
             HirExprKind::BoolLit(v) => self.emit(ty, Op::ConstBool(*v)),
             HirExprKind::StringLit(v) => self.emit(ty, Op::ConstString(v.clone())),
 
-            HirExprKind::Var(name) => self.emit(ty, Op::LoadLocal(name.clone())),
+            HirExprKind::Var(name) => {
+                let v = self.emit(ty, Op::LoadLocal(name.clone()));
+                if let Some(&elem_ty) = self.array_locals.get(name) {
+                    self.array_values.insert(v, elem_ty);
+                }
+                v
+            }
 
             HirExprKind::Binary { op, left, right } => {
                 let l = self.lower_expr(left);
@@ -414,6 +436,9 @@ impl MirLowering {
                 args,
             } => {
                 let obj_val = self.lower_expr(object);
+                if method == "len" && args.is_empty() && self.array_values.contains_key(&obj_val) {
+                    return self.emit(self.types.i64(), Op::ArrayLen { object: obj_val });
+                }
                 let mut all_args = vec![obj_val];
                 all_args.extend(args.iter().map(|a| self.lower_expr(a)));
                 let callee = self
@@ -453,62 +478,135 @@ impl MirLowering {
             HirExprKind::Index { object, index } => {
                 let obj = self.lower_expr(object);
                 let idx = self.lower_expr(index);
-                self.emit(
-                    ty,
-                    Op::GetIndex {
-                        object: obj,
-                        index: idx,
-                    },
-                )
+                if let Some(&elem_ty) = self.array_values.get(&obj) {
+                    let len_val = self.emit(self.types.i64(), Op::ArrayLen { object: obj });
+                    self.emit(
+                        self.types.unit(),
+                        Op::BoundsCheck {
+                            index: idx,
+                            len: len_val,
+                        },
+                    );
+                    self.emit(
+                        elem_ty,
+                        Op::GetIndex {
+                            object: obj,
+                            index: idx,
+                        },
+                    )
+                } else {
+                    self.emit(
+                        ty,
+                        Op::GetIndex {
+                            object: obj,
+                            index: idx,
+                        },
+                    )
+                }
             }
 
             HirExprKind::Assign { target, value } => {
-                let val = self.lower_expr(value);
+                let mut val = self.lower_expr(value);
                 match &target.kind {
-                    HirExprKind::Var(name) => self.emit(
-                        ty,
-                        Op::StoreLocal {
-                            name: name.clone(),
-                            value: val,
-                        },
-                    ),
-                    HirExprKind::Index { object, index } => {
-                        let object = self.lower_expr(object);
-                        let index = self.lower_expr(index);
+                    HirExprKind::Var(name) => {
+                        if let Some(&elem_ty) = self.array_values.get(&val) {
+                            if matches!(value.kind, HirExprKind::Var(_)) {
+                                val = self.emit(ty, Op::ArcRetain { value: val });
+                                self.array_values.insert(val, elem_ty);
+                            }
+                            self.array_locals.insert(name.clone(), elem_ty);
+                        }
                         self.emit(
                             ty,
-                            Op::StoreIndex {
-                                object,
-                                index,
+                            Op::StoreLocal {
+                                name: name.clone(),
                                 value: val,
                             },
                         )
+                    }
+                    HirExprKind::Index { object, index } => {
+                        let obj = self.lower_expr(object);
+                        if let Some(&elem_ty) = self.array_values.get(&obj) {
+                            let uniq = self.emit(
+                                object.ty,
+                                Op::EnsureUnique {
+                                    object: obj,
+                                    elem_ty,
+                                },
+                            );
+                            self.array_values.insert(uniq, elem_ty);
+                            if let HirExprKind::Var(name) = &object.kind {
+                                self.emit(
+                                    object.ty,
+                                    Op::StoreLocal {
+                                        name: name.clone(),
+                                        value: uniq,
+                                    },
+                                );
+                            }
+                            let idx = self.lower_expr(index);
+                            let len_val =
+                                self.emit(self.types.i64(), Op::ArrayLen { object: uniq });
+                            self.emit(
+                                self.types.unit(),
+                                Op::BoundsCheck {
+                                    index: idx,
+                                    len: len_val,
+                                },
+                            );
+                            self.emit(
+                                elem_ty,
+                                Op::StoreIndex {
+                                    object: uniq,
+                                    index: idx,
+                                    value: val,
+                                },
+                            )
+                        } else {
+                            let idx = self.lower_expr(index);
+                            self.emit(
+                                ty,
+                                Op::StoreIndex {
+                                    object: obj,
+                                    index: idx,
+                                    value: val,
+                                },
+                            )
+                        }
                     }
                     _ => val,
                 }
             }
 
             HirExprKind::Array(elems) => {
-                let arr_alloca = self.emit(
+                let elem_ty = elems
+                    .first()
+                    .map(|e| e.ty)
+                    .unwrap_or_else(|| self.types.i64());
+                let len_val = self.emit(self.types.i64(), Op::ConstInt(elems.len() as i64));
+                let cap_val = self.emit(self.types.i64(), Op::ConstInt(elems.len().max(4) as i64));
+                let arr = self.emit(
                     ty,
-                    Op::Alloca {
-                        name: format!("__array_literal_{}", self.next_value),
-                        ty,
+                    Op::ArrayAlloc {
+                        elem_ty,
+                        len: len_val,
+                        cap: cap_val,
                     },
                 );
+                self.array_values.insert(arr, elem_ty);
                 for (idx, elem) in elems.iter().enumerate() {
                     let elem_val = self.lower_expr(elem);
                     let idx_val = self.emit(self.types.i64(), Op::ConstInt(idx as i64));
                     self.emit(
-                        ty,
+                        elem_ty,
                         Op::StoreIndex {
-                            object: arr_alloca,
+                            object: arr,
                             index: idx_val,
                             value: elem_val,
                         },
                     );
                 }
-                arr_alloca
+                arr
             }
             HirExprKind::Tuple(elems) => {
                 for e in elems {

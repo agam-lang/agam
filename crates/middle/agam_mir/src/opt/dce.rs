@@ -141,7 +141,12 @@ fn is_side_effectful(instr: &Instruction, live_locals: &HashSet<String>) -> bool
         Op::StoreLocal { name, .. } | Op::Alloca { name, .. } | Op::ArcAlloc { name, .. } => {
             live_locals.contains(name)
         }
-        Op::ArcRetain { .. } | Op::ArcRelease { .. } | Op::StackDrop { .. } => true,
+        Op::ArcRetain { .. }
+        | Op::ArcRelease { .. }
+        | Op::StackDrop { .. }
+        | Op::ArrayAlloc { .. }
+        | Op::BoundsCheck { .. }
+        | Op::EnsureUnique { .. } => true,
         Op::GpuIntrinsic { .. } => true, // Conservatively mark as having side effects (like barriers)
         Op::InlineAsm { .. } => true,    // Inline ASM might have side effects
         Op::Syscall { .. } => true,      // Direct OS syscalls have arbitrary external side effects
@@ -223,6 +228,17 @@ fn mark_used_values(instr: &Instruction, used_values: &mut HashSet<ValueId>) {
         | Op::ArcAlloc { .. } => {}
         Op::ArcRetain { value } | Op::ArcRelease { value } | Op::StackDrop { value } => {
             used_values.insert(*value);
+        }
+        Op::ArrayAlloc { len, cap, .. } => {
+            used_values.insert(*len);
+            used_values.insert(*cap);
+        }
+        Op::ArrayLen { object } | Op::EnsureUnique { object, .. } => {
+            used_values.insert(*object);
+        }
+        Op::BoundsCheck { index, len } => {
+            used_values.insert(*index);
+            used_values.insert(*len);
         }
         Op::EnumConstruct { payload, .. } => {
             used_values.extend(payload.iter().copied());

@@ -618,11 +618,18 @@ fn analyze_function(
                 Op::ArcRetain { value } => value_type(&layout, *value),
                 Op::ArcRelease { .. } => LlvmType::default_int(),
                 Op::StackDrop { .. } => LlvmType::default_int(),
+                Op::ArrayAlloc { .. } | Op::EnsureUnique { .. } => LlvmType::OpaquePtr,
+                Op::ArrayLen { .. } => LlvmType::Int(LlvmIntType {
+                    bits: 64,
+                    signed: true,
+                }),
+                Op::BoundsCheck { .. } => LlvmType::default_int(),
                 Op::StoreIndex { value, .. } => value_type(&layout, *value),
                 Op::GetField { .. } => {
                     infer_llvm_type_from_type_id(instr.ty).unwrap_or_else(LlvmType::default_int)
                 }
-                Op::GetIndex { object, .. } => value_type(&layout, *object),
+                Op::GetIndex { object, .. } => infer_llvm_type_from_type_id(instr.ty)
+                    .unwrap_or_else(|| value_type(&layout, *object)),
                 Op::Phi(entries) => entries
                     .iter()
                     .map(|(_, value)| value_type(&layout, *value))
@@ -770,7 +777,11 @@ fn analyze_function(
                             .get(value)
                             .copied()
                             .unwrap_or_else(|| default_sign_for_type(value_type(&layout, *value))),
-                        Op::ArcRelease { .. } | Op::StackDrop { .. } => SignInfo::Unknown,
+                        Op::ArcRelease { .. } | Op::StackDrop { .. } | Op::BoundsCheck { .. } => {
+                            SignInfo::Unknown
+                        }
+                        Op::ArrayAlloc { .. } | Op::EnsureUnique { .. } => SignInfo::Unknown,
+                        Op::ArrayLen { .. } => SignInfo::NonNegative,
                         Op::GetField { object, .. } => value_signs
                             .get(object)
                             .copied()
@@ -1786,6 +1797,29 @@ impl LlvmEmitter {
         .unwrap();
         let uses_str_concat = self.external_decls.remove("agam_str_concat").is_some();
         let uses_float_to_str = self.external_decls.remove("agam_float_to_str").is_some();
+        let uses_array_rt = self.external_decls.remove("agam_array_alloc").is_some()
+            | self.external_decls.remove("agam_array_len").is_some()
+            | self
+                .external_decls
+                .remove("agam_array_ensure_unique")
+                .is_some()
+            | self.external_decls.remove("agam_array_retain").is_some();
+        let uses_bounds_panic = self.external_decls.remove("agam_bounds_panic").is_some();
+        let bounds_fmt_ptr = if uses_bounds_panic {
+            self.register_external_decl("snprintf", "declare i32 @snprintf(i8*, i64, i8*, ...)");
+            self.register_external_decl("write", "declare i64 @write(i32, i8*, i64)");
+            self.register_external_decl("abort", "declare void @abort() noreturn");
+            Some(self.intern_string_constant(
+                "panic: index out of bounds: index %lld out of range for length %lld\n",
+            ))
+        } else {
+            None
+        };
+        if uses_array_rt {
+            self.register_external_decl("malloc", "declare i8* @malloc(i64)");
+            self.register_external_decl("calloc", "declare i8* @calloc(i64, i64)");
+            self.register_external_decl("memcpy", "declare i8* @memcpy(i8*, i8*, i64)");
+        }
         let float_fmt_ptrs = if uses_float_to_str {
             self.register_external_decl("malloc", "declare i8* @malloc(i64)");
             self.register_external_decl("memcpy", "declare i8* @memcpy(i8*, i8*, i64)");
@@ -1919,6 +1953,107 @@ impl LlvmEmitter {
                    ret i8* %buf\n\
                  }}\n\n"
             ));
+        }
+        if let Some(bounds_fmt) = bounds_fmt_ptr {
+            output.push_str(&format!(
+                "define void @agam_bounds_panic(i64 %idx, i64 %len) {{\n\
+                 entry:\n\
+                   %buf = alloca [128 x i8]\n\
+                   %buf_p = getelementptr inbounds [128 x i8], [128 x i8]* %buf, i64 0, i64 0\n\
+                   %n32 = call i32 (i8*, i64, i8*, ...) @snprintf(i8* %buf_p, i64 128, i8* {bounds_fmt}, i64 %idx, i64 %len)\n\
+                   %n64 = sext i32 %n32 to i64\n\
+                   %u_w = call i64 @write(i32 2, i8* %buf_p, i64 %n64)\n\
+                   call void @abort()\n\
+                   unreachable\n\
+                 }}\n\n"
+            ));
+        }
+        if uses_array_rt {
+            output.push_str(
+                "%AgamArray = type { i64, i64, i64, i64* }\n\n\
+                 define i8* @agam_array_alloc(i64 %len, i64 %cap) {\n\
+                 entry:\n\
+                   %raw = call i8* @malloc(i64 32)\n\
+                   %arr = bitcast i8* %raw to %AgamArray*\n\
+                   %rc_p = getelementptr inbounds %AgamArray, %AgamArray* %arr, i32 0, i32 0\n\
+                   store i64 1, i64* %rc_p\n\
+                   %len_p = getelementptr inbounds %AgamArray, %AgamArray* %arr, i32 0, i32 1\n\
+                   store i64 %len, i64* %len_p\n\
+                   %cap_lt = icmp slt i64 %cap, %len\n\
+                   %eff_cap = select i1 %cap_lt, i64 %len, i64 %cap\n\
+                   %cap_p = getelementptr inbounds %AgamArray, %AgamArray* %arr, i32 0, i32 2\n\
+                   store i64 %eff_cap, i64* %cap_p\n\
+                   %cap_pos = icmp sgt i64 %eff_cap, 0\n\
+                   %alloc_n = select i1 %cap_pos, i64 %eff_cap, i64 1\n\
+                   %data_raw = call i8* @calloc(i64 %alloc_n, i64 8)\n\
+                   %data_p = bitcast i8* %data_raw to i64*\n\
+                   %dp_field = getelementptr inbounds %AgamArray, %AgamArray* %arr, i32 0, i32 3\n\
+                   store i64* %data_p, i64** %dp_field\n\
+                   ret i8* %raw\n\
+                 }\n\n\
+                 define i64 @agam_array_len(i8* %ptr) {\n\
+                 entry:\n\
+                   %is_null = icmp eq i8* %ptr, null\n\
+                   br i1 %is_null, label %ret_zero, label %load_len\n\
+                 ret_zero:\n\
+                   ret i64 0\n\
+                 load_len:\n\
+                   %arr = bitcast i8* %ptr to %AgamArray*\n\
+                   %len_p = getelementptr inbounds %AgamArray, %AgamArray* %arr, i32 0, i32 1\n\
+                   %len = load i64, i64* %len_p\n\
+                   ret i64 %len\n\
+                 }\n\n\
+                 define i8* @agam_array_retain(i8* %ptr) {\n\
+                 entry:\n\
+                   %is_null = icmp eq i8* %ptr, null\n\
+                   br i1 %is_null, label %done, label %inc\n\
+                 inc:\n\
+                   %arr = bitcast i8* %ptr to %AgamArray*\n\
+                   %rc_p = getelementptr inbounds %AgamArray, %AgamArray* %arr, i32 0, i32 0\n\
+                   %rc = load i64, i64* %rc_p\n\
+                   %rc1 = add i64 %rc, 1\n\
+                   store i64 %rc1, i64* %rc_p\n\
+                   br label %done\n\
+                 done:\n\
+                   ret i8* %ptr\n\
+                 }\n\n\
+                 define i8* @agam_array_ensure_unique(i8* %ptr) {\n\
+                 entry:\n\
+                   %is_null = icmp eq i8* %ptr, null\n\
+                   br i1 %is_null, label %ret_orig, label %check_rc\n\
+                 check_rc:\n\
+                   %arr = bitcast i8* %ptr to %AgamArray*\n\
+                   %rc_p = getelementptr inbounds %AgamArray, %AgamArray* %arr, i32 0, i32 0\n\
+                   %rc = load i64, i64* %rc_p\n\
+                   %is_uniq = icmp ule i64 %rc, 1\n\
+                   br i1 %is_uniq, label %ret_orig, label %clone\n\
+                 ret_orig:\n\
+                   ret i8* %ptr\n\
+                 clone:\n\
+                   %rc_dec = sub i64 %rc, 1\n\
+                   store i64 %rc_dec, i64* %rc_p\n\
+                   %len_p = getelementptr inbounds %AgamArray, %AgamArray* %arr, i32 0, i32 1\n\
+                   %len = load i64, i64* %len_p\n\
+                   %cap_p = getelementptr inbounds %AgamArray, %AgamArray* %arr, i32 0, i32 2\n\
+                   %cap = load i64, i64* %cap_p\n\
+                   %new_raw = call i8* @agam_array_alloc(i64 %len, i64 %cap)\n\
+                   %has_elems = icmp sgt i64 %len, 0\n\
+                   br i1 %has_elems, label %do_copy, label %ret_new\n\
+                 do_copy:\n\
+                   %new_arr = bitcast i8* %new_raw to %AgamArray*\n\
+                   %src_dp_f = getelementptr inbounds %AgamArray, %AgamArray* %arr, i32 0, i32 3\n\
+                   %src_dp = load i64*, i64** %src_dp_f\n\
+                   %dst_dp_f = getelementptr inbounds %AgamArray, %AgamArray* %new_arr, i32 0, i32 3\n\
+                   %dst_dp = load i64*, i64** %dst_dp_f\n\
+                   %src_i8 = bitcast i64* %src_dp to i8*\n\
+                   %dst_i8 = bitcast i64* %dst_dp to i8*\n\
+                   %bytes = mul i64 %len, 8\n\
+                   %u_cp = call i8* @memcpy(i8* %dst_i8, i8* %src_i8, i64 %bytes)\n\
+                   br label %ret_new\n\
+                 ret_new:\n\
+                   ret i8* %new_raw\n\
+                 }\n\n",
+            );
         }
         if uses_gpu_host_runtime {
             emit_gpu_host_runtime_helpers(&mut output);
@@ -2689,7 +2824,24 @@ impl LlvmEmitter {
             }
             Op::ArcRetain { value } => {
                 let source = get_value(values, *value)?;
-                values.insert(instr.result, source);
+                if source.ty == LlvmType::OpaquePtr {
+                    self.register_external_decl(
+                        "agam_array_retain",
+                        "declare i8* @agam_array_retain(i8*)",
+                    );
+                    writeln!(
+                        out,
+                        "  {} = call i8* @agam_array_retain(i8* {})",
+                        result_name, source.repr
+                    )
+                    .unwrap();
+                    values.insert(
+                        instr.result,
+                        ValueRef::new(LlvmType::OpaquePtr, result_name.clone(), result_sign),
+                    );
+                } else {
+                    values.insert(instr.result, source);
+                }
             }
             Op::ArcRelease { .. } => {
                 values.insert(
@@ -2956,8 +3108,6 @@ impl LlvmEmitter {
             Op::GetIndex { object, index } => {
                 let obj = get_value(values, *object)?;
                 let idx = get_value(values, *index)?;
-                let elem_ty = result_ty.ir();
-                let ptr_name = format!("%v{}_idx_ptr", instr.result.0);
                 let idx_coerced = self.coerce_value(
                     out,
                     &idx,
@@ -2966,22 +3116,78 @@ impl LlvmEmitter {
                         signed: true,
                     }),
                 )?;
-                writeln!(
-                    out,
-                    "  {} = getelementptr inbounds {}, {}* {}, i64 {}",
-                    ptr_name, elem_ty, elem_ty, obj.repr, idx_coerced.repr
-                )
-                .unwrap();
-                writeln!(
-                    out,
-                    "  {} = load {}, {}* {}, align 8",
-                    result_name, elem_ty, elem_ty, ptr_name
-                )
-                .unwrap();
-                values.insert(
-                    instr.result,
-                    ValueRef::new(result_ty, result_name.clone(), result_sign),
-                );
+                if obj.ty == LlvmType::OpaquePtr {
+                    self.register_external_decl(
+                        "agam_array_alloc",
+                        "declare i8* @agam_array_alloc(i64, i64)",
+                    );
+                    let arr_cast = format!("%arr_g_{}", self.fresh_temp_id());
+                    let dp_field = format!("%dp_f_{}", self.fresh_temp_id());
+                    let data_ptr = format!("%dp_{}", self.fresh_temp_id());
+                    let elem_ptr = format!("%ep_{}", self.fresh_temp_id());
+                    let raw64 = format!("%raw64_{}", self.fresh_temp_id());
+                    writeln!(
+                        out,
+                        "  {} = bitcast i8* {} to %AgamArray*",
+                        arr_cast, obj.repr
+                    )
+                    .unwrap();
+                    writeln!(
+                        out,
+                        "  {} = getelementptr inbounds %AgamArray, %AgamArray* {}, i32 0, i32 3",
+                        dp_field, arr_cast
+                    )
+                    .unwrap();
+                    writeln!(out, "  {} = load i64*, i64** {}", data_ptr, dp_field).unwrap();
+                    writeln!(
+                        out,
+                        "  {} = getelementptr inbounds i64, i64* {}, i64 {}",
+                        elem_ptr, data_ptr, idx_coerced.repr
+                    )
+                    .unwrap();
+                    writeln!(out, "  {} = load i64, i64* {}", raw64, elem_ptr).unwrap();
+                    let raw_ref = ValueRef::new(
+                        LlvmType::Int(LlvmIntType {
+                            bits: 64,
+                            signed: true,
+                        }),
+                        raw64.clone(),
+                        result_sign,
+                    );
+                    let final_ref = if result_ty == LlvmType::Float(LlvmFloatType::F64) {
+                        writeln!(out, "  {} = bitcast i64 {} to double", result_name, raw64)
+                            .unwrap();
+                        ValueRef::new(result_ty, result_name.clone(), result_sign)
+                    } else if result_ty == LlvmType::Float(LlvmFloatType::F32) {
+                        let tmp32 = format!("%f32_i_{}", self.fresh_temp_id());
+                        writeln!(out, "  {} = trunc i64 {} to i32", tmp32, raw64).unwrap();
+                        writeln!(out, "  {} = bitcast i32 {} to float", result_name, tmp32)
+                            .unwrap();
+                        ValueRef::new(result_ty, result_name.clone(), result_sign)
+                    } else {
+                        self.coerce_value(out, &raw_ref, result_ty)?
+                    };
+                    values.insert(instr.result, final_ref);
+                } else {
+                    let elem_ty = result_ty.ir();
+                    let ptr_name = format!("%v{}_idx_ptr", instr.result.0);
+                    writeln!(
+                        out,
+                        "  {} = getelementptr inbounds {}, {}* {}, i64 {}",
+                        ptr_name, elem_ty, elem_ty, obj.repr, idx_coerced.repr
+                    )
+                    .unwrap();
+                    writeln!(
+                        out,
+                        "  {} = load {}, {}* {}, align 8",
+                        result_name, elem_ty, elem_ty, ptr_name
+                    )
+                    .unwrap();
+                    values.insert(
+                        instr.result,
+                        ValueRef::new(result_ty, result_name.clone(), result_sign),
+                    );
+                }
             }
             Op::StoreIndex {
                 object,
@@ -2991,8 +3197,6 @@ impl LlvmEmitter {
                 let obj = get_value(values, *object)?;
                 let idx = get_value(values, *index)?;
                 let val = get_value(values, *value)?;
-                let elem_ty = val.ty.ir();
-                let ptr_name = format!("%tmp_store_ptr_{}", self.fresh_temp_id());
                 let idx_coerced = self.coerce_value(
                     out,
                     &idx,
@@ -3001,21 +3205,176 @@ impl LlvmEmitter {
                         signed: true,
                     }),
                 )?;
+                if obj.ty == LlvmType::OpaquePtr {
+                    self.register_external_decl(
+                        "agam_array_alloc",
+                        "declare i8* @agam_array_alloc(i64, i64)",
+                    );
+                    let arr_cast = format!("%arr_s_{}", self.fresh_temp_id());
+                    let dp_field = format!("%dp_sf_{}", self.fresh_temp_id());
+                    let data_ptr = format!("%sdp_{}", self.fresh_temp_id());
+                    let elem_ptr = format!("%sep_{}", self.fresh_temp_id());
+                    writeln!(
+                        out,
+                        "  {} = bitcast i8* {} to %AgamArray*",
+                        arr_cast, obj.repr
+                    )
+                    .unwrap();
+                    writeln!(
+                        out,
+                        "  {} = getelementptr inbounds %AgamArray, %AgamArray* {}, i32 0, i32 3",
+                        dp_field, arr_cast
+                    )
+                    .unwrap();
+                    writeln!(out, "  {} = load i64*, i64** {}", data_ptr, dp_field).unwrap();
+                    writeln!(
+                        out,
+                        "  {} = getelementptr inbounds i64, i64* {}, i64 {}",
+                        elem_ptr, data_ptr, idx_coerced.repr
+                    )
+                    .unwrap();
+                    let val64 = if val.ty == LlvmType::Float(LlvmFloatType::F64) {
+                        let b = format!("%f64_b_{}", self.fresh_temp_id());
+                        writeln!(out, "  {} = bitcast double {} to i64", b, val.repr).unwrap();
+                        b
+                    } else if val.ty == LlvmType::Float(LlvmFloatType::F32) {
+                        let b = format!("%f32_b_{}", self.fresh_temp_id());
+                        let z = format!("%f32_z_{}", self.fresh_temp_id());
+                        writeln!(out, "  {} = bitcast float {} to i32", b, val.repr).unwrap();
+                        writeln!(out, "  {} = zext i32 {} to i64", z, b).unwrap();
+                        z
+                    } else {
+                        self.coerce_value(
+                            out,
+                            &val,
+                            LlvmType::Int(LlvmIntType {
+                                bits: 64,
+                                signed: true,
+                            }),
+                        )?
+                        .repr
+                    };
+                    writeln!(out, "  store i64 {}, i64* {}", val64, elem_ptr).unwrap();
+                    values.insert(
+                        instr.result,
+                        ValueRef::new(val.ty, val.repr.clone(), val.sign),
+                    );
+                } else {
+                    let elem_ty = val.ty.ir();
+                    let ptr_name = format!("%tmp_store_ptr_{}", self.fresh_temp_id());
+                    writeln!(
+                        out,
+                        "  {} = getelementptr inbounds {}, {}* {}, i64 {}",
+                        ptr_name, elem_ty, elem_ty, obj.repr, idx_coerced.repr
+                    )
+                    .unwrap();
+                    writeln!(
+                        out,
+                        "  store {} {}, {}* {}, align 8",
+                        elem_ty, val.repr, elem_ty, ptr_name
+                    )
+                    .unwrap();
+                    values.insert(
+                        instr.result,
+                        ValueRef::new(val.ty, val.repr.clone(), val.sign),
+                    );
+                }
+            }
+            Op::ArrayAlloc { len, cap, .. } => {
+                self.register_external_decl(
+                    "agam_array_alloc",
+                    "declare i8* @agam_array_alloc(i64, i64)",
+                );
+                let l = get_value(values, *len)?;
+                let c = get_value(values, *cap)?;
+                let i64_ty = LlvmType::Int(LlvmIntType {
+                    bits: 64,
+                    signed: true,
+                });
+                let l64 = self.coerce_value(out, &l, i64_ty)?;
+                let c64 = self.coerce_value(out, &c, i64_ty)?;
                 writeln!(
                     out,
-                    "  {} = getelementptr inbounds {}, {}* {}, i64 {}",
-                    ptr_name, elem_ty, elem_ty, obj.repr, idx_coerced.repr
-                )
-                .unwrap();
-                writeln!(
-                    out,
-                    "  store {} {}, {}* {}, align 8",
-                    elem_ty, val.repr, elem_ty, ptr_name
+                    "  {} = call i8* @agam_array_alloc(i64 {}, i64 {})",
+                    result_name, l64.repr, c64.repr
                 )
                 .unwrap();
                 values.insert(
                     instr.result,
-                    ValueRef::new(val.ty, val.repr.clone(), val.sign),
+                    ValueRef::new(LlvmType::OpaquePtr, result_name.clone(), result_sign),
+                );
+            }
+            Op::ArrayLen { object } => {
+                self.register_external_decl("agam_array_len", "declare i64 @agam_array_len(i8*)");
+                let obj = get_value(values, *object)?;
+                writeln!(
+                    out,
+                    "  {} = call i64 @agam_array_len(i8* {})",
+                    result_name, obj.repr
+                )
+                .unwrap();
+                values.insert(
+                    instr.result,
+                    ValueRef::new(result_ty, result_name.clone(), SignInfo::NonNegative),
+                );
+            }
+            Op::BoundsCheck { index, len } => {
+                self.register_external_decl(
+                    "agam_bounds_panic",
+                    "declare void @agam_bounds_panic(i64, i64)",
+                );
+                let idx = get_value(values, *index)?;
+                let l = get_value(values, *len)?;
+                let i64_ty = LlvmType::Int(LlvmIntType {
+                    bits: 64,
+                    signed: true,
+                });
+                let idx64 = self.coerce_value(out, &idx, i64_ty)?;
+                let len64 = self.coerce_value(out, &l, i64_ty)?;
+                let oob = format!("%oob_{}", self.fresh_temp_id());
+                let lbl_oob = format!("bc_oob_{}", self.fresh_temp_id());
+                let lbl_ok = format!("bc_ok_{}", self.fresh_temp_id());
+                writeln!(
+                    out,
+                    "  {} = icmp uge i64 {}, {}",
+                    oob, idx64.repr, len64.repr
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "  br i1 {}, label %{}, label %{}",
+                    oob, lbl_oob, lbl_ok
+                )
+                .unwrap();
+                writeln!(out, "{}:", lbl_oob).unwrap();
+                writeln!(
+                    out,
+                    "  call void @agam_bounds_panic(i64 {}, i64 {})",
+                    idx64.repr, len64.repr
+                )
+                .unwrap();
+                writeln!(out, "  unreachable").unwrap();
+                writeln!(out, "{}:", lbl_ok).unwrap();
+                values.insert(
+                    instr.result,
+                    ValueRef::new(result_ty, result_ty.default_value(), result_sign),
+                );
+            }
+            Op::EnsureUnique { object, .. } => {
+                self.register_external_decl(
+                    "agam_array_ensure_unique",
+                    "declare i8* @agam_array_ensure_unique(i8*)",
+                );
+                let obj = get_value(values, *object)?;
+                writeln!(
+                    out,
+                    "  {} = call i8* @agam_array_ensure_unique(i8* {})",
+                    result_name, obj.repr
+                )
+                .unwrap();
+                values.insert(
+                    instr.result,
+                    ValueRef::new(LlvmType::OpaquePtr, result_name.clone(), result_sign),
                 );
             }
             Op::Phi(entries) => {

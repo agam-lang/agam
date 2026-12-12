@@ -124,6 +124,10 @@ pub fn run(module: &mut MirModule) -> bool {
                     | Op::ArcRetain { .. }
                     | Op::ArcRelease { .. }
                     | Op::StackDrop { .. }
+                    | Op::ArrayAlloc { .. }
+                    | Op::ArrayLen { .. }
+                    | Op::BoundsCheck { .. }
+                    | Op::EnsureUnique { .. }
                     | Op::GetField { .. }
                     | Op::GetIndex { .. }
                     | Op::Phi(_)
