@@ -27,6 +27,26 @@ agam_str agam_str_concat(agam_str a, agam_str b) {
   return out;
 }
 
+agam_str agam_int_to_str(long long v) {
+  char* buf = (char*)malloc(32);
+  snprintf(buf, 32, "%lld", v);
+  return buf;
+}
+
+agam_str agam_float_to_str(double v) {
+  char* buf = (char*)malloc(64);
+  snprintf(buf, 64, "%g", v);
+  return buf;
+}
+
+agam_str agam_bool_to_str(int v) {
+  return v ? "true" : "false";
+}
+
+agam_int agam_str_len(agam_str s) {
+  return s ? (agam_int)strlen(s) : 0;
+}
+
 typedef struct AgamTensor {
   agam_int rows;
   agam_int cols;

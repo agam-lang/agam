@@ -106,8 +106,11 @@ pub fn run(module: &mut MirModule) -> bool {
                             value_consts.remove(&instr.result);
                         }
                     }
-                    Op::Cast { value, .. } => {
-                        if let Some(constant) = value_consts.get(value).cloned() {
+                    Op::Cast { value, target_ty } => {
+                        // Do not erase casts to Str (TypeId(3)) into raw numeric/bool constants.
+                        if *target_ty != agam_sema::symbol::TypeId(3)
+                            && let Some(constant) = value_consts.get(value).cloned()
+                        {
                             instr.op = constant.to_op();
                             value_consts.insert(instr.result, constant);
                             changed = true;

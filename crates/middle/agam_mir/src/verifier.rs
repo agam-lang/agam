@@ -476,15 +476,20 @@ impl MirVerifier {
             for instr in &block.instructions {
                 match &instr.op {
                     Op::Call { callee, args } => {
-                        for arg in args {
-                            if let Some(roots) = provenance.get(arg)
-                                && !roots.is_empty()
-                            {
-                                errors.push(MirVerificationError::EscapingStackAllocation {
-                                    value: *arg,
-                                    in_block: block.id,
-                                    reason: format!("passed to external/unknown call `{}`", callee),
-                                });
+                        if !is_non_escaping_builtin(callee) {
+                            for arg in args {
+                                if let Some(roots) = provenance.get(arg)
+                                    && !roots.is_empty()
+                                {
+                                    errors.push(MirVerificationError::EscapingStackAllocation {
+                                        value: *arg,
+                                        in_block: block.id,
+                                        reason: format!(
+                                            "passed to external/unknown call `{}`",
+                                            callee
+                                        ),
+                                    });
+                                }
                             }
                         }
                     }
@@ -1190,4 +1195,55 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn test_verifier_allows_stack_aggregate_passed_to_len() {
+        let b0 = BlockId(0);
+        let v_alloc = ValueId(0);
+        let v_len = ValueId(1);
+
+        let func = MirFunction {
+            name: "test_len_builtin".into(),
+            generics: vec![],
+            params: vec![],
+            return_ty: TypeId(4),
+            entry: b0,
+            blocks: vec![BasicBlock {
+                id: b0,
+                instructions: vec![
+                    Instruction {
+                        result: v_alloc,
+                        ty: TypeId(3),
+                        op: Op::Alloca {
+                            name: "arr".into(),
+                            ty: TypeId(3),
+                        },
+                    },
+                    Instruction {
+                        result: v_len,
+                        ty: TypeId(4),
+                        op: Op::Call {
+                            callee: "len".into(),
+                            args: vec![v_alloc],
+                        },
+                    },
+                ],
+                terminator: Terminator::Return(v_len),
+            }],
+            target: Default::default(),
+            gpu_config: None,
+        };
+
+        assert!(
+            MirVerifier::verify_function(&func).is_ok(),
+            "known builtin `len` must not be flagged as EscapingStackAllocation"
+        );
+    }
+}
+
+fn is_non_escaping_builtin(callee: &str) -> bool {
+    matches!(
+        callee,
+        "len" | "has_next" | "next" | "print" | "println" | "eprint" | "eprintln"
+    )
 }

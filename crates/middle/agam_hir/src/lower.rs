@@ -598,7 +598,19 @@ impl HirLowering {
                             });
                         }
                         FStringPart::Expr(e) => {
-                            result_parts.push(self.lower_expr(e));
+                            let lowered = self.lower_expr(e);
+                            if lowered.ty != self.types.str() {
+                                result_parts.push(HirExpr {
+                                    id: self.fresh_id(),
+                                    ty: self.types.str(),
+                                    kind: HirExprKind::Cast {
+                                        expr: Box::new(lowered),
+                                        target_ty: self.types.str(),
+                                    },
+                                });
+                            } else {
+                                result_parts.push(lowered);
+                            }
                         }
                     }
                 }

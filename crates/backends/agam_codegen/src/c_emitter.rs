@@ -389,7 +389,10 @@ fn is_print_builtin(name: &str) -> bool {
 }
 
 fn has_runtime_prelude_definition(name: &str) -> bool {
-    is_print_builtin(name) || builtin_signature(name).is_some() || is_effect_prelude_function(name)
+    is_print_builtin(name)
+        || name == "len"
+        || builtin_signature(name).is_some()
+        || is_effect_prelude_function(name)
 }
 
 /// Return true if `name` is an effect dispatch function emitted in the prelude.
@@ -918,6 +921,15 @@ fn emit_instruction(
                     }
                 }
                 writeln!(out, "  {} {} = 0;", result_ty.name(), v).unwrap();
+            } else if callee == "len" && args.len() == 1 {
+                writeln!(
+                    out,
+                    "  {} {} = agam_str_len((agam_str)__v{});",
+                    result_ty.name(),
+                    v,
+                    args[0].0
+                )
+                .unwrap();
             } else {
                 let arg_strs: Vec<String> = args.iter().map(|a| format!("__v{}", a.0)).collect();
                 writeln!(
@@ -1066,15 +1078,26 @@ fn emit_instruction(
             }
         }
         Op::Cast { value, .. } => {
-            writeln!(
-                out,
-                "  {} {} = ({})__v{};",
-                result_ty.name(),
-                v,
-                result_ty.name(),
-                value.0
-            )
-            .unwrap();
+            let src_ty = value_type(layout, *value);
+            if result_ty == CType::Str && src_ty != CType::Str {
+                let helper = match src_ty {
+                    CType::Int => format!("agam_int_to_str((long long)__v{})", value.0),
+                    CType::Float => format!("agam_float_to_str((double)__v{})", value.0),
+                    CType::Bool => format!("agam_bool_to_str((int)__v{})", value.0),
+                    _ => format!("(agam_str)__v{}", value.0),
+                };
+                writeln!(out, "  {} {} = {};", result_ty.name(), v, helper).unwrap();
+            } else {
+                writeln!(
+                    out,
+                    "  {} {} = ({})__v{};",
+                    result_ty.name(),
+                    v,
+                    result_ty.name(),
+                    value.0
+                )
+                .unwrap();
+            }
         }
         Op::EffectPerform {
             effect,

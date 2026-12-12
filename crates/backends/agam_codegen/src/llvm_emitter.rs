@@ -1773,6 +1773,12 @@ impl LlvmEmitter {
             "declare noundef i64 @strtoll(i8* nocapture noundef readonly, i8** nocapture, i32 noundef) local_unnamed_addr #1"
         )
         .unwrap();
+        let uses_str_concat = self.external_decls.remove("agam_str_concat").is_some();
+        if uses_str_concat {
+            self.register_external_decl("strlen", "declare i64 @strlen(i8*)");
+            self.register_external_decl("malloc", "declare i8* @malloc(i64)");
+            self.register_external_decl("memcpy", "declare i8* @memcpy(i8*, i8*, i64)");
+        }
         for decl in self.external_decls.values() {
             writeln!(output, "{decl}").unwrap();
         }
@@ -1815,6 +1821,23 @@ impl LlvmEmitter {
                ret i32 %1\n\
              }\n\n",
         );
+        if uses_str_concat {
+            output.push_str(
+                "define i8* @agam_str_concat(i8* %a, i8* %b) {\n\
+                 entry:\n\
+                   %alen = call i64 @strlen(i8* %a)\n\
+                   %blen = call i64 @strlen(i8* %b)\n\
+                   %total = add i64 %alen, %blen\n\
+                   %alloc_sz = add i64 %total, 1\n\
+                   %buf = call i8* @malloc(i64 %alloc_sz)\n\
+                   %unused1 = call i8* @memcpy(i8* %buf, i8* %a, i64 %alen)\n\
+                   %dst2 = getelementptr inbounds i8, i8* %buf, i64 %alen\n\
+                   %blen1 = add i64 %blen, 1\n\
+                   %unused2 = call i8* @memcpy(i8* %dst2, i8* %b, i64 %blen1)\n\
+                   ret i8* %buf\n\
+                 }\n\n",
+            );
+        }
         if uses_gpu_host_runtime {
             emit_gpu_host_runtime_helpers(&mut output);
         }
@@ -2745,6 +2768,37 @@ impl LlvmEmitter {
                     values.insert(
                         instr.result,
                         ValueRef::new(LlvmType::default_int(), "0", result_sign),
+                    );
+                } else if callee == "len"
+                    && arg_values.len() == 1
+                    && arg_values[0].ty == LlvmType::Str
+                {
+                    self.register_external_decl("strlen", "declare i64 @strlen(i8*)");
+                    let len64 = format!("%str_len_{}", self.fresh_temp_id());
+                    writeln!(
+                        out,
+                        "  {} = call i64 @strlen(i8* {})",
+                        len64, arg_values[0].repr
+                    )
+                    .unwrap();
+                    let final_repr = if let LlvmType::Int(int_ty) = result_ty
+                        && int_ty.bits != 64
+                    {
+                        writeln!(
+                            out,
+                            "  {} = trunc i64 {} to {}",
+                            result_name,
+                            len64,
+                            result_ty.ir()
+                        )
+                        .unwrap();
+                        result_name.clone()
+                    } else {
+                        len64
+                    };
+                    values.insert(
+                        instr.result,
+                        ValueRef::new(result_ty, final_repr, SignInfo::NonNegative),
                     );
                 } else {
                     let symbol = self.call_target_symbol(callee);
@@ -4078,6 +4132,75 @@ impl LlvmEmitter {
                     int_ty.ir(),
                     value.repr,
                     target.ir()
+                )
+                .unwrap();
+            }
+            (LlvmType::Int(int_ty), LlvmType::Str) => {
+                let val64 = if int_ty.bits == 64 {
+                    value.repr.clone()
+                } else {
+                    let ext_temp = format!("%fmt_i64_{}", self.fresh_temp_id());
+                    let ext_op = if int_ty.bits < 64 {
+                        if int_ty.signed { "sext" } else { "zext" }
+                    } else {
+                        "trunc"
+                    };
+                    writeln!(
+                        out,
+                        "  {} = {} {} {} to i64",
+                        ext_temp,
+                        ext_op,
+                        int_ty.ir(),
+                        value.repr
+                    )
+                    .unwrap();
+                    ext_temp
+                };
+                self.register_external_decl("malloc", "declare i8* @malloc(i64)");
+                self.register_external_decl(
+                    "snprintf",
+                    "declare i32 @snprintf(i8*, i64, i8*, ...)",
+                );
+                let fmt_ptr = self.intern_string_constant("%lld");
+                let snp_res = format!("%snp_{}", self.fresh_temp_id());
+                writeln!(out, "  {} = call i8* @malloc(i64 32)", temp).unwrap();
+                writeln!(
+                    out,
+                    "  {} = call i32 (i8*, i64, i8*, ...) @snprintf(i8* {}, i64 32, i8* {}, i64 {})",
+                    snp_res, temp, fmt_ptr, val64
+                )
+                .unwrap();
+            }
+            (LlvmType::Float(float_ty), LlvmType::Str) => {
+                let val_f64 = if float_ty == LlvmFloatType::F64 {
+                    value.repr.clone()
+                } else {
+                    let ext_temp = format!("%fmt_f64_{}", self.fresh_temp_id());
+                    writeln!(out, "  {} = fpext float {} to double", ext_temp, value.repr).unwrap();
+                    ext_temp
+                };
+                self.register_external_decl("malloc", "declare i8* @malloc(i64)");
+                self.register_external_decl(
+                    "snprintf",
+                    "declare i32 @snprintf(i8*, i64, i8*, ...)",
+                );
+                let fmt_ptr = self.intern_string_constant("%g");
+                let snp_res = format!("%snp_{}", self.fresh_temp_id());
+                writeln!(out, "  {} = call i8* @malloc(i64 64)", temp).unwrap();
+                writeln!(
+                    out,
+                    "  {} = call i32 (i8*, i64, i8*, ...) @snprintf(i8* {}, i64 64, i8* {}, double {})",
+                    snp_res, temp, fmt_ptr, val_f64
+                )
+                .unwrap();
+            }
+            (LlvmType::Bool, LlvmType::Str) => {
+                let true_ptr = self.intern_string_constant("true");
+                let false_ptr = self.intern_string_constant("false");
+                writeln!(
+                    out,
+                    "  {} = select i1 {}, i8* {}, i8* {}",
+                    temp, value.repr, true_ptr, false_ptr
                 )
                 .unwrap();
             }
@@ -7221,7 +7344,7 @@ mod tests {
     fn test_emit_string_concat_call() {
         let llvm =
             compile_to_llvm("fn main() { let name = \"World\"; println(\"Hello, \" + name); }");
-        assert!(llvm.contains("declare i8* @agam_str_concat(i8*, i8*)"));
+        assert!(llvm.contains("define i8* @agam_str_concat(i8* %a, i8* %b)"));
         assert!(llvm.contains("call i8* @agam_str_concat"));
     }
 

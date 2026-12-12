@@ -726,6 +726,11 @@ const RT_SPECIALIZATION_HIT: &str = "__agam_jit_specialization_hit";
 const RT_SPECIALIZATION_FALLBACK: &str = "__agam_jit_specialization_fallback";
 const RT_SPECIALIZATION_ENABLED: &str = "__agam_jit_specialization_enabled";
 const RT_FREE: &str = "__agam_jit_free";
+const RT_STR_CONCAT: &str = "__agam_jit_str_concat";
+const RT_INT_TO_STR: &str = "__agam_jit_int_to_str";
+const RT_FLOAT_TO_STR: &str = "__agam_jit_float_to_str";
+const RT_BOOL_TO_STR: &str = "__agam_jit_bool_to_str";
+const RT_STR_LEN: &str = "__agam_jit_str_len";
 const MAX_CALL_CACHE_ARGS: usize = 4;
 const DEFAULT_CALL_CACHE_CAPACITY: usize = 256;
 const DEFAULT_CALL_CACHE_WARMUP: u64 = 32;
@@ -1128,9 +1133,20 @@ impl AgamJit {
                     operand_ty,
                     mem_flags,
                 )?;
-                emit_binop(
-                    builder, *op, left_val, right_val, operand_ty, operand_ty, result_ty,
-                )
+                if *op == MirBinOp::Add && result_ty == JitType::Str {
+                    let concat_func = self.runtime_func_id(
+                        RT_STR_CONCAT,
+                        &[JitType::Str, JitType::Str],
+                        Some(JitType::Str),
+                    )?;
+                    let concat_ref = self.module.declare_func_in_func(concat_func, builder.func);
+                    let call_inst = builder.ins().call(concat_ref, &[left_val, right_val]);
+                    Ok(builder.inst_results(call_inst)[0])
+                } else {
+                    emit_binop(
+                        builder, *op, left_val, right_val, operand_ty, operand_ty, result_ty,
+                    )
+                }
             }
             Op::UnOp { op, operand } => {
                 let operand_val = lookup_value(values, *operand)?;
@@ -1141,6 +1157,21 @@ impl AgamJit {
                 if is_print_builtin(callee) {
                     self.emit_print_call(builder, layout, values, args)?;
                     Ok(default_value(builder, result_ty, pointer_type))
+                } else if callee == "len"
+                    && args.len() == 1
+                    && value_type(layout, args[0]) == JitType::Str
+                {
+                    let str_val = lookup_value(values, args[0])?;
+                    let i64_ty = JitType::Int {
+                        bits: 64,
+                        signed: true,
+                    };
+                    let len_func =
+                        self.runtime_func_id(RT_STR_LEN, &[JitType::Str], Some(i64_ty))?;
+                    let len_ref = self.module.declare_func_in_func(len_func, builder.func);
+                    let call_inst = builder.ins().call(len_ref, &[str_val]);
+                    let len64 = builder.inst_results(call_inst)[0];
+                    self.coerce_value(builder, len64, i64_ty, result_ty, mem_flags)
                 } else if let Some(var) = local_vars.get(callee) {
                     let func_ptr = builder.use_var(*var);
                     let mut lowered_args = Vec::with_capacity(args.len());
@@ -1281,14 +1312,67 @@ impl AgamJit {
                 let value = lookup_value(values, *value_id)?;
                 let source_ty = value_type(layout, *value_id);
                 let target_ty = infer_jit_type_from_type_id(*target_ty).unwrap_or(result_ty);
-                emit_cast(
-                    builder,
-                    value,
-                    source_ty,
-                    target_ty,
-                    mem_flags,
-                    pointer_type,
-                )
+                if target_ty == JitType::Str && source_ty != JitType::Str {
+                    match source_ty {
+                        JitType::Int { .. } => {
+                            let i64_ty = JitType::Int {
+                                bits: 64,
+                                signed: true,
+                            };
+                            let val64 =
+                                self.coerce_value(builder, value, source_ty, i64_ty, mem_flags)?;
+                            let fn_id =
+                                self.runtime_func_id(RT_INT_TO_STR, &[i64_ty], Some(JitType::Str))?;
+                            let fn_ref = self.module.declare_func_in_func(fn_id, builder.func);
+                            let call_inst = builder.ins().call(fn_ref, &[val64]);
+                            Ok(builder.inst_results(call_inst)[0])
+                        }
+                        JitType::Float32 | JitType::Float64 => {
+                            let val64 = self.coerce_value(
+                                builder,
+                                value,
+                                source_ty,
+                                JitType::Float64,
+                                mem_flags,
+                            )?;
+                            let fn_id = self.runtime_func_id(
+                                RT_FLOAT_TO_STR,
+                                &[JitType::Float64],
+                                Some(JitType::Str),
+                            )?;
+                            let fn_ref = self.module.declare_func_in_func(fn_id, builder.func);
+                            let call_inst = builder.ins().call(fn_ref, &[val64]);
+                            Ok(builder.inst_results(call_inst)[0])
+                        }
+                        JitType::Bool => {
+                            let fn_id = self.runtime_func_id(
+                                RT_BOOL_TO_STR,
+                                &[JitType::Bool],
+                                Some(JitType::Str),
+                            )?;
+                            let fn_ref = self.module.declare_func_in_func(fn_id, builder.func);
+                            let call_inst = builder.ins().call(fn_ref, &[value]);
+                            Ok(builder.inst_results(call_inst)[0])
+                        }
+                        _ => emit_cast(
+                            builder,
+                            value,
+                            source_ty,
+                            target_ty,
+                            mem_flags,
+                            pointer_type,
+                        ),
+                    }
+                } else {
+                    emit_cast(
+                        builder,
+                        value,
+                        source_ty,
+                        target_ty,
+                        mem_flags,
+                        pointer_type,
+                    )
+                }
             }
             Op::EffectPerform { .. } => {
                 Err("MIR effect perform is not yet supported by the Cranelift JIT slice".into())
@@ -2075,6 +2159,11 @@ fn register_runtime_symbols(builder: &mut JITBuilder) {
         rt_specialization_enabled as *const u8,
     );
     builder.symbol(RT_FREE, rt_free as *const u8);
+    builder.symbol(RT_STR_CONCAT, rt_str_concat as *const u8);
+    builder.symbol(RT_INT_TO_STR, rt_int_to_str as *const u8);
+    builder.symbol(RT_FLOAT_TO_STR, rt_float_to_str as *const u8);
+    builder.symbol(RT_BOOL_TO_STR, rt_bool_to_str as *const u8);
+    builder.symbol(RT_STR_LEN, rt_str_len as *const u8);
 }
 
 fn jit_value_to_exit_code(value: JitValue) -> Result<i32, String> {
@@ -4023,6 +4112,55 @@ extern "C" fn rt_free(value: *const c_char) {
     if !value.is_null() {
         JIT_FREE_CALL_COUNT.with(|c| *c.borrow_mut() += 1);
     }
+}
+
+extern "C" fn rt_str_concat(a: *const c_char, b: *const c_char) -> *const c_char {
+    let sa = if a.is_null() {
+        ""
+    } else {
+        unsafe { CStr::from_ptr(a) }.to_str().unwrap_or("")
+    };
+    let sb = if b.is_null() {
+        ""
+    } else {
+        unsafe { CStr::from_ptr(b) }.to_str().unwrap_or("")
+    };
+    let mut joined = String::with_capacity(sa.len() + sb.len());
+    joined.push_str(sa);
+    joined.push_str(sb);
+    match std::ffi::CString::new(joined) {
+        Ok(cstr) => cstr.into_raw(),
+        Err(_) => std::ptr::null(),
+    }
+}
+
+extern "C" fn rt_int_to_str(value: i64) -> *const c_char {
+    match std::ffi::CString::new(value.to_string()) {
+        Ok(cstr) => cstr.into_raw(),
+        Err(_) => std::ptr::null(),
+    }
+}
+
+extern "C" fn rt_float_to_str(value: f64) -> *const c_char {
+    match std::ffi::CString::new(format!("{value}")) {
+        Ok(cstr) => cstr.into_raw(),
+        Err(_) => std::ptr::null(),
+    }
+}
+
+extern "C" fn rt_bool_to_str(value: i8) -> *const c_char {
+    let s = if value == 0 { "false" } else { "true" };
+    match std::ffi::CString::new(s) {
+        Ok(cstr) => cstr.into_raw(),
+        Err(_) => std::ptr::null(),
+    }
+}
+
+extern "C" fn rt_str_len(value: *const c_char) -> i64 {
+    if value.is_null() {
+        return 0;
+    }
+    unsafe { CStr::from_ptr(value) }.to_bytes().len() as i64
 }
 
 fn emit_runtime_output(fragment: &str) {
