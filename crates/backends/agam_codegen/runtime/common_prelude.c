@@ -33,14 +33,33 @@ agam_str agam_int_to_str(long long v) {
   return buf;
 }
 
+static agam_str agam_strdup_literal(const char* lit, size_t len) {
+  char* buf = (char*)malloc(len + 1);
+  memcpy(buf, lit, len + 1);
+  return buf;
+}
+
 agam_str agam_float_to_str(double v) {
+  uint64_t bits = 0;
+  memcpy(&bits, &v, sizeof(bits));
+  uint64_t abs_bits = bits & 0x7fffffffffffffffULL;
+  int neg = (bits >> 63) != 0;
+  if (abs_bits > 0x7ff0000000000000ULL) {
+    return agam_strdup_literal("NaN", 3);
+  }
+  if (abs_bits == 0x7ff0000000000000ULL) {
+    return neg ? agam_strdup_literal("-inf", 4) : agam_strdup_literal("inf", 3);
+  }
+  if (abs_bits == 0) {
+    return neg ? agam_strdup_literal("-0", 2) : agam_strdup_literal("0", 1);
+  }
   char* buf = (char*)malloc(64);
-  snprintf(buf, 64, "%g", v);
+  snprintf(buf, 64, "%.17g", v);
   return buf;
 }
 
 agam_str agam_bool_to_str(int v) {
-  return v ? "true" : "false";
+  return v ? agam_strdup_literal("true", 4) : agam_strdup_literal("false", 5);
 }
 
 agam_int agam_str_len(agam_str s) {

@@ -1774,6 +1774,22 @@ impl LlvmEmitter {
         )
         .unwrap();
         let uses_str_concat = self.external_decls.remove("agam_str_concat").is_some();
+        let uses_float_to_str = self.external_decls.remove("agam_float_to_str").is_some();
+        let float_fmt_ptrs = if uses_float_to_str {
+            self.register_external_decl("malloc", "declare i8* @malloc(i64)");
+            self.register_external_decl("memcpy", "declare i8* @memcpy(i8*, i8*, i64)");
+            self.register_external_decl("snprintf", "declare i32 @snprintf(i8*, i64, i8*, ...)");
+            Some((
+                self.intern_string_constant("%.17g"),
+                self.intern_string_constant("NaN"),
+                self.intern_string_constant("inf"),
+                self.intern_string_constant("-inf"),
+                self.intern_string_constant("-0"),
+                self.intern_string_constant("0"),
+            ))
+        } else {
+            None
+        };
         if uses_str_concat {
             self.register_external_decl("strlen", "declare i64 @strlen(i8*)");
             self.register_external_decl("malloc", "declare i8* @malloc(i64)");
@@ -1837,6 +1853,44 @@ impl LlvmEmitter {
                    ret i8* %buf\n\
                  }\n\n",
             );
+        }
+        if let Some((fmt_g, str_nan, str_inf, str_ninf, str_nzero, str_zero)) = float_fmt_ptrs {
+            output.push_str(&format!(
+                "define i8* @agam_float_to_str(double %v) {{\n\
+                 entry:\n\
+                   %bits = bitcast double %v to i64\n\
+                   %abs_bits = and i64 %bits, 9223372036854775807\n\
+                   %neg = icmp slt i64 %bits, 0\n\
+                   %is_nan = icmp ugt i64 %abs_bits, 9218868437227405312\n\
+                   br i1 %is_nan, label %ret_nan, label %check_inf\n\
+                 ret_nan:\n\
+                   %b_nan = call i8* @malloc(i64 4)\n\
+                   %u_nan = call i8* @memcpy(i8* %b_nan, i8* {str_nan}, i64 4)\n\
+                   ret i8* %b_nan\n\
+                 check_inf:\n\
+                   %is_inf = icmp eq i64 %abs_bits, 9218868437227405312\n\
+                   br i1 %is_inf, label %ret_inf, label %check_zero\n\
+                 ret_inf:\n\
+                   %src_inf = select i1 %neg, i8* {str_ninf}, i8* {str_inf}\n\
+                   %len_inf = select i1 %neg, i64 5, i64 4\n\
+                   %b_inf = call i8* @malloc(i64 %len_inf)\n\
+                   %u_inf = call i8* @memcpy(i8* %b_inf, i8* %src_inf, i64 %len_inf)\n\
+                   ret i8* %b_inf\n\
+                 check_zero:\n\
+                   %is_zero = icmp eq i64 %abs_bits, 0\n\
+                   br i1 %is_zero, label %ret_zero, label %ret_finite\n\
+                 ret_zero:\n\
+                   %src_z = select i1 %neg, i8* {str_nzero}, i8* {str_zero}\n\
+                   %len_z = select i1 %neg, i64 3, i64 2\n\
+                   %b_z = call i8* @malloc(i64 %len_z)\n\
+                   %u_z = call i8* @memcpy(i8* %b_z, i8* %src_z, i64 %len_z)\n\
+                   ret i8* %b_z\n\
+                 ret_finite:\n\
+                   %buf = call i8* @malloc(i64 64)\n\
+                   %u_fin = call i32 (i8*, i64, i8*, ...) @snprintf(i8* %buf, i64 64, i8* {fmt_g}, double %v)\n\
+                   ret i8* %buf\n\
+                 }}\n\n"
+            ));
         }
         if uses_gpu_host_runtime {
             emit_gpu_host_runtime_helpers(&mut output);
@@ -4179,28 +4233,42 @@ impl LlvmEmitter {
                     writeln!(out, "  {} = fpext float {} to double", ext_temp, value.repr).unwrap();
                     ext_temp
                 };
-                self.register_external_decl("malloc", "declare i8* @malloc(i64)");
                 self.register_external_decl(
-                    "snprintf",
-                    "declare i32 @snprintf(i8*, i64, i8*, ...)",
+                    "agam_float_to_str",
+                    "declare i8* @agam_float_to_str(double)",
                 );
-                let fmt_ptr = self.intern_string_constant("%g");
-                let snp_res = format!("%snp_{}", self.fresh_temp_id());
-                writeln!(out, "  {} = call i8* @malloc(i64 64)", temp).unwrap();
                 writeln!(
                     out,
-                    "  {} = call i32 (i8*, i64, i8*, ...) @snprintf(i8* {}, i64 64, i8* {}, double {})",
-                    snp_res, temp, fmt_ptr, val_f64
+                    "  {} = call i8* @agam_float_to_str(double {})",
+                    temp, val_f64
                 )
                 .unwrap();
             }
             (LlvmType::Bool, LlvmType::Str) => {
+                self.register_external_decl("malloc", "declare i8* @malloc(i64)");
+                self.register_external_decl("memcpy", "declare i8* @memcpy(i8*, i8*, i64)");
                 let true_ptr = self.intern_string_constant("true");
                 let false_ptr = self.intern_string_constant("false");
+                let src_sel = format!("%b_src_{}", self.fresh_temp_id());
+                let len_sel = format!("%b_len_{}", self.fresh_temp_id());
+                let unused_cp = format!("%b_cp_{}", self.fresh_temp_id());
                 writeln!(
                     out,
                     "  {} = select i1 {}, i8* {}, i8* {}",
-                    temp, value.repr, true_ptr, false_ptr
+                    src_sel, value.repr, true_ptr, false_ptr
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "  {} = select i1 {}, i64 5, i64 6",
+                    len_sel, value.repr
+                )
+                .unwrap();
+                writeln!(out, "  {} = call i8* @malloc(i64 {})", temp, len_sel).unwrap();
+                writeln!(
+                    out,
+                    "  {} = call i8* @memcpy(i8* {}, i8* {}, i64 {})",
+                    unused_cp, temp, src_sel, len_sel
                 )
                 .unwrap();
             }

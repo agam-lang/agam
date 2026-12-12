@@ -127,4 +127,85 @@ fn test_primes() -> bool:
         );
         Ok(())
     }
+
+    #[test]
+    fn test_cross_backend_fstring_float_matrix_and_len_parity()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let src = r#"@lang.base
+fn main() -> i32:
+    let b = true
+    print(f"x={42} y={1.5} b={b}")
+    let s = "hello"
+    print(s.len())
+    print(f"{1.5}")
+    print(f"{100.0}")
+    print(f"{1234567.0}")
+    print(f"{1e21}")
+    print(f"{1e-7}")
+    print(f"{0.1 + 0.2}")
+    print(f"{0.0 / 0.0}")
+    print(f"{1.0 / 0.0}")
+    print(f"{-0.0}")
+    return 0
+"#;
+        let mir = compile_to_mir(src)?;
+
+        // 1. Cranelift JIT execution
+        let (jit_exit, jit_out) =
+            agam_jit::run_main_with_options_captured(&mir, &[], agam_jit::JitOptions::default())?;
+        assert_eq!(jit_exit, 0, "JIT main exited non-zero");
+
+        // 2. LLVM AOT compilation & execution
+        let llvm_ir = emit_llvm(&mir)?;
+        let tmp_dir = std::env::temp_dir();
+        let ll_path = tmp_dir.join("agam_diff_fstr_parity.ll");
+        let llvm_bin = tmp_dir.join("agam_diff_fstr_parity_llvm");
+        std::fs::write(&ll_path, &llvm_ir)?;
+        let clang_status = std::process::Command::new("clang")
+            .args([
+                "-Wno-override-module",
+                ll_path.to_str().unwrap_or(""),
+                "-lm",
+                "-o",
+                llvm_bin.to_str().unwrap_or(""),
+            ])
+            .status()?;
+        assert!(clang_status.success(), "clang LLVM link failed");
+        let llvm_run = std::process::Command::new(&llvm_bin).output()?;
+        assert!(llvm_run.status.success(), "LLVM binary exited non-zero");
+        let llvm_out = String::from_utf8_lossy(&llvm_run.stdout).to_string();
+
+        // 3. C backend compilation & execution
+        let c_code = agam_codegen::c_emitter::emit_c(&mir);
+        let c_path = tmp_dir.join("agam_diff_fstr_parity.c");
+        let c_bin = tmp_dir.join("agam_diff_fstr_parity_c");
+        std::fs::write(&c_path, &c_code)?;
+        let cc_status = std::process::Command::new("cc")
+            .args([
+                c_path.to_str().unwrap_or(""),
+                "-lm",
+                "-o",
+                c_bin.to_str().unwrap_or(""),
+            ])
+            .status()?;
+        assert!(cc_status.success(), "cc C compile failed");
+        let c_run = std::process::Command::new(&c_bin).output()?;
+        assert!(c_run.status.success(), "C binary exited non-zero");
+        let c_out = String::from_utf8_lossy(&c_run.stdout).to_string();
+
+        let _ = std::fs::remove_file(&ll_path);
+        let _ = std::fs::remove_file(&llvm_bin);
+        let _ = std::fs::remove_file(&c_path);
+        let _ = std::fs::remove_file(&c_bin);
+
+        assert_eq!(
+            jit_out, llvm_out,
+            "JIT vs LLVM output mismatch:\nJIT:\n{jit_out}\nLLVM:\n{llvm_out}"
+        );
+        assert_eq!(
+            jit_out, c_out,
+            "JIT vs C output mismatch:\nJIT:\n{jit_out}\nC:\n{c_out}"
+        );
+        Ok(())
+    }
 }

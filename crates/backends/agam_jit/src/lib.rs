@@ -4114,46 +4114,70 @@ extern "C" fn rt_free(value: *const c_char) {
     }
 }
 
+unsafe extern "C" {
+    fn malloc(size: usize) -> *mut c_char;
+    fn snprintf(s: *mut c_char, n: usize, format: *const c_char, ...) -> i32;
+}
+
+fn alloc_c_string_bytes(bytes: &[u8]) -> *const c_char {
+    let total = bytes.len() + 1;
+    unsafe {
+        let ptr = malloc(total);
+        if ptr.is_null() {
+            return std::ptr::null();
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr() as *const c_char, ptr, bytes.len());
+        *ptr.add(bytes.len()) = 0;
+        ptr
+    }
+}
+
 extern "C" fn rt_str_concat(a: *const c_char, b: *const c_char) -> *const c_char {
     let sa = if a.is_null() {
-        ""
+        b""
     } else {
-        unsafe { CStr::from_ptr(a) }.to_str().unwrap_or("")
+        unsafe { CStr::from_ptr(a) }.to_bytes()
     };
     let sb = if b.is_null() {
-        ""
+        b""
     } else {
-        unsafe { CStr::from_ptr(b) }.to_str().unwrap_or("")
+        unsafe { CStr::from_ptr(b) }.to_bytes()
     };
-    let mut joined = String::with_capacity(sa.len() + sb.len());
-    joined.push_str(sa);
-    joined.push_str(sb);
-    match std::ffi::CString::new(joined) {
-        Ok(cstr) => cstr.into_raw(),
-        Err(_) => std::ptr::null(),
-    }
+    let mut joined = Vec::with_capacity(sa.len() + sb.len());
+    joined.extend_from_slice(sa);
+    joined.extend_from_slice(sb);
+    alloc_c_string_bytes(&joined)
 }
 
 extern "C" fn rt_int_to_str(value: i64) -> *const c_char {
-    match std::ffi::CString::new(value.to_string()) {
-        Ok(cstr) => cstr.into_raw(),
-        Err(_) => std::ptr::null(),
-    }
+    alloc_c_string_bytes(value.to_string().as_bytes())
 }
 
 extern "C" fn rt_float_to_str(value: f64) -> *const c_char {
-    match std::ffi::CString::new(format!("{value}")) {
-        Ok(cstr) => cstr.into_raw(),
-        Err(_) => std::ptr::null(),
+    let bits = value.to_bits();
+    let abs_bits = bits & 0x7fff_ffff_ffff_ffff;
+    let neg = (bits >> 63) != 0;
+    if abs_bits > 0x7ff0_0000_0000_0000 {
+        return alloc_c_string_bytes(b"NaN");
+    }
+    if abs_bits == 0x7ff0_0000_0000_0000 {
+        return alloc_c_string_bytes(if neg { b"-inf" } else { b"inf" });
+    }
+    if abs_bits == 0 {
+        return alloc_c_string_bytes(if neg { b"-0" } else { b"0" });
+    }
+    unsafe {
+        let buf = malloc(64);
+        if buf.is_null() {
+            return std::ptr::null();
+        }
+        snprintf(buf, 64, c"%.17g".as_ptr(), value);
+        buf
     }
 }
 
 extern "C" fn rt_bool_to_str(value: i8) -> *const c_char {
-    let s = if value == 0 { "false" } else { "true" };
-    match std::ffi::CString::new(s) {
-        Ok(cstr) => cstr.into_raw(),
-        Err(_) => std::ptr::null(),
-    }
+    alloc_c_string_bytes(if value == 0 { b"false" } else { b"true" })
 }
 
 extern "C" fn rt_str_len(value: *const c_char) -> i64 {

@@ -834,7 +834,25 @@ fn emit_instruction(
             writeln!(out, "  {} {} = {};", result_ty.name(), v, val).unwrap();
         }
         Op::ConstFloat(val) => {
-            writeln!(out, "  {} {} = {};", result_ty.name(), v, val).unwrap();
+            let lit = if val.is_nan() {
+                "(0.0 / 0.0)".to_string()
+            } else if val.is_infinite() {
+                if *val < 0.0 {
+                    "(-1.0 / 0.0)".to_string()
+                } else {
+                    "(1.0 / 0.0)".to_string()
+                }
+            } else if *val == 0.0 && val.is_sign_negative() {
+                "(-0.0)".to_string()
+            } else {
+                let s = format!("{val}");
+                if s.contains('.') || s.contains('e') || s.contains('E') {
+                    s
+                } else {
+                    format!("{s}.0")
+                }
+            };
+            writeln!(out, "  {} {} = {};", result_ty.name(), v, lit).unwrap();
         }
         Op::ConstBool(val) => {
             writeln!(
