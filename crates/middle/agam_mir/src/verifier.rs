@@ -460,43 +460,42 @@ impl MirVerifier {
 
         // Now verify escape invariants across all blocks and terminators
         for block in &func.blocks {
-            if let Terminator::Return(ret_val) = &block.terminator {
-                if let Some(roots) = provenance.get(ret_val) {
-                    if !roots.is_empty() {
-                        errors.push(MirVerificationError::EscapingStackAllocation {
-                            value: *ret_val,
-                            in_block: block.id,
-                            reason: "escapes through function return".into(),
-                        });
-                    }
-                }
+            if let Terminator::Return(ret_val) = &block.terminator
+                && let Some(roots) = provenance.get(ret_val)
+                && !roots.is_empty()
+            {
+                errors.push(MirVerificationError::EscapingStackAllocation {
+                    value: *ret_val,
+                    in_block: block.id,
+                    reason: "escapes through function return".into(),
+                });
             }
 
             for instr in &block.instructions {
                 match &instr.op {
                     Op::Call { callee, args } => {
                         for arg in args {
-                            if let Some(roots) = provenance.get(arg) {
-                                if !roots.is_empty() {
-                                    errors.push(MirVerificationError::EscapingStackAllocation {
-                                        value: *arg,
-                                        in_block: block.id,
-                                        reason: format!("passed to external/unknown call `{}`", callee),
-                                    });
-                                }
+                            if let Some(roots) = provenance.get(arg)
+                                && !roots.is_empty()
+                            {
+                                errors.push(MirVerificationError::EscapingStackAllocation {
+                                    value: *arg,
+                                    in_block: block.id,
+                                    reason: format!("passed to external/unknown call `{}`", callee),
+                                });
                             }
                         }
                     }
                     Op::EffectPerform { effect, operation, args } => {
                         for arg in args {
-                            if let Some(roots) = provenance.get(arg) {
-                                if !roots.is_empty() {
-                                    errors.push(MirVerificationError::EscapingStackAllocation {
-                                        value: *arg,
-                                        in_block: block.id,
-                                        reason: format!("passed across effect boundary {}.{}", effect, operation),
-                                    });
-                                }
+                            if let Some(roots) = provenance.get(arg)
+                                && !roots.is_empty()
+                            {
+                                errors.push(MirVerificationError::EscapingStackAllocation {
+                                    value: *arg,
+                                    in_block: block.id,
+                                    reason: format!("passed across effect boundary {}.{}", effect, operation),
+                                });
                             }
                         }
                     }

@@ -879,10 +879,11 @@ impl PostDominatorTree {
         }
 
         // If there's an immediate post-dominator that post-dominates alloc_block and is in func:
-        if let Some(target) = self.ipdom(alloc_block) {
-            if self.post_dominates(target, alloc_block) && func.blocks.iter().any(|b| b.id == target) {
-                return vec![target];
-            }
+        if let Some(target) = self.ipdom(alloc_block)
+            && self.post_dominates(target, alloc_block)
+            && func.blocks.iter().any(|b| b.id == target)
+        {
+            return vec![target];
         }
 
         // Otherwise find all exit blocks reachable from alloc_block

@@ -559,8 +559,7 @@ impl EventDemuxer {
                 break res as usize;
             };
 
-            for i in 0..nfds {
-                let ev = epoll_events[i];
+            for &ev in epoll_events.iter().take(nfds) {
                 let ev_flags = ev.events;
                 let readable = (ev_flags & (libc::EPOLLIN as u32 | libc::EPOLLPRI as u32)) != 0;
                 let writable = (ev_flags & (libc::EPOLLOUT as u32)) != 0;
