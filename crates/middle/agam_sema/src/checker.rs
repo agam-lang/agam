@@ -62,6 +62,30 @@ impl TypeChecker {
     /// Run type checking on a module.
     pub fn check_module(&mut self, module: &Module) {
         self.is_base_mode = module.syntax_profile != SyntaxProfile::Advance;
+        // Pre-pass: resolve declared function parameter and return types so call-site
+        // checks can validate argument types before bodies are checked.
+        for decl in &module.declarations {
+            if let DeclKind::Function(f) = &decl.kind {
+                let param_tys: Vec<TypeId> = f
+                    .params
+                    .iter()
+                    .map(|p| self.resolve_type_expr(&p.ty))
+                    .collect();
+                let ret_ty = f
+                    .return_type
+                    .as_ref()
+                    .map(|t| self.resolve_type_expr(t))
+                    .unwrap_or_else(|| self.types.unit());
+                if let Some(sym_id) = self.scopes.lookup(&f.name.name)
+                    && let SymbolKind::Function {
+                        params, return_ty, ..
+                    } = &mut self.scopes.get_mut(sym_id).kind
+                {
+                    *params = param_tys;
+                    *return_ty = ret_ty;
+                }
+            }
+        }
         for decl in &module.declarations {
             self.check_decl(decl);
         }
@@ -69,8 +93,13 @@ impl TypeChecker {
         self.engine.solve(&self.types);
         // Convert inference errors to type errors.
         for err in &self.engine.errors {
+            let message = if err.context.is_empty() {
+                err.message.clone()
+            } else {
+                format!("{}: {}", err.context, err.message)
+            };
             self.errors.push(TypeError {
-                message: err.message.clone(),
+                message,
                 span: Span::dummy(),
             });
         }
@@ -321,21 +350,30 @@ impl TypeChecker {
                 let rt = self.infer_expr(right);
 
                 match op {
-                    // Arithmetic: both operands same type, result = same type
+                    // Arithmetic: widen mixed integer widths (e.g. i32 / i64), else constrain equal
                     BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::Pow => {
-                        self.engine
-                            .constrain(lt, rt, "binary operands must have same type");
-                        lt
+                        if let Some(widened) = self.widen_int_pair(lt, rt) {
+                            widened
+                        } else {
+                            self.engine
+                                .constrain(lt, rt, "binary operands must have same type");
+                            lt
+                        }
                     }
-                    // Comparison: both operands same, result = bool
+                    // Comparison: widen mixed integer widths, else constrain equal, result = bool
                     BinOp::Eq
                     | BinOp::NotEq
                     | BinOp::Lt
                     | BinOp::LtEq
                     | BinOp::Gt
                     | BinOp::GtEq => {
-                        self.engine
-                            .constrain(lt, rt, "comparison operands must have same type");
+                        if self.widen_int_pair(lt, rt).is_none() {
+                            self.engine.constrain(
+                                lt,
+                                rt,
+                                "comparison operands must have same type",
+                            );
+                        }
                         self.types.bool()
                     }
                     // Logical: both must be bool
@@ -394,6 +432,38 @@ impl TypeChecker {
                         );
                     }
                     return builtin.return_type(&mut self.types);
+                }
+                if let ExprKind::Identifier(ident) = &callee.kind
+                    && let Some(sym_id) = self.scopes.lookup(&ident.name)
+                    && let SymbolKind::Function {
+                        params,
+                        variadic,
+                        return_ty,
+                        ..
+                    } = self.scopes.get(sym_id).kind.clone()
+                {
+                    for (i, (expected, actual)) in params
+                        .iter()
+                        .copied()
+                        .zip(arg_tys.iter().copied())
+                        .enumerate()
+                    {
+                        self.engine.constrain(
+                            expected,
+                            actual,
+                            format!("[E0308] mismatched types in argument {}", i + 1),
+                        );
+                    }
+                    if let Some(elem_ty) = variadic {
+                        for (i, actual) in arg_tys.iter().copied().enumerate().skip(params.len()) {
+                            self.engine.constrain(
+                                elem_ty,
+                                actual,
+                                format!("[E0308] mismatched types in argument {}", i + 1),
+                            );
+                        }
+                    }
+                    return return_ty;
                 }
                 self.types.fresh_var() // Return type inferred later
             }
@@ -591,6 +661,7 @@ impl TypeChecker {
                 // handle..with returns the result of the body under the handler
                 self.types.fresh_var()
             }
+            ExprKind::Error => self.types.error(),
             ExprKind::BlockExpr(block) => {
                 for stmt in &block.stmts {
                     self.check_stmt(stmt);
@@ -718,6 +789,18 @@ impl TypeChecker {
                     .map(|variants| TypeShape::EnumWithPayload { variants }),
                 _ => None,
             },
+            _ => None,
+        }
+    }
+
+    fn widen_int_pair(&self, lt: TypeId, rt: TypeId) -> Option<TypeId> {
+        match (self.types.get(lt), self.types.get(rt)) {
+            (Type::Int(a), Type::Int(b)) if a != b => {
+                Some(if a.bits() >= b.bits() { lt } else { rt })
+            }
+            (Type::UInt(a), Type::UInt(b)) if a != b => {
+                Some(if a.bits() >= b.bits() { lt } else { rt })
+            }
             _ => None,
         }
     }

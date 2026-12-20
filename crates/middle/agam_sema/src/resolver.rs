@@ -74,6 +74,7 @@ impl Resolver {
                     f.name.name.clone(),
                     SymbolKind::Function {
                         params: param_tys,
+                        variadic: None,
                         return_ty: ret_ty,
                         is_async: f.is_async,
                         generics,
@@ -232,13 +233,7 @@ impl Resolver {
         // Declare parameters
         for param in &f.params {
             let ty = self.resolve_type_expr_to_id(&param.ty);
-            if let Some(name) = self.pattern_name(&param.pattern) {
-                let _ = self.scopes.declare(
-                    name,
-                    SymbolKind::Variable { mutable: true, ty },
-                    param.span,
-                );
-            }
+            self.declare_pattern_bindings(&param.pattern, true, ty, param.span, false);
         }
 
         // Resolve body
@@ -292,25 +287,7 @@ impl Resolver {
                 } else {
                     self.types.fresh_var()
                 };
-                if let Some(name) = self.pattern_name(pattern)
-                    && let Err(prev) = self.scopes.declare(
-                        name.clone(),
-                        SymbolKind::Variable {
-                            mutable: *mutable,
-                            ty: resolved_ty,
-                        },
-                        stmt.span,
-                    )
-                {
-                    let prev_sym = self.scopes.get(prev);
-                    self.errors.push(ResolveError {
-                        message: format!(
-                            "'{}' is already declared in this scope (previously at {:?})",
-                            name, prev_sym.span
-                        ),
-                        span: stmt.span,
-                    });
-                }
+                self.declare_pattern_bindings(pattern, *mutable, resolved_ty, stmt.span, true);
             }
             StmtKind::Const { name, ty, value } => {
                 self.resolve_expr(value);
@@ -352,16 +329,8 @@ impl Resolver {
             } => {
                 self.resolve_expr(iterable);
                 self.scopes.push_scope();
-                if let Some(name) = self.pattern_name(pattern) {
-                    let _ = self.scopes.declare(
-                        name,
-                        SymbolKind::Variable {
-                            mutable: true,
-                            ty: self.types.fresh_var(),
-                        },
-                        stmt.span,
-                    );
-                }
+                let elem_ty = self.types.fresh_var();
+                self.declare_pattern_bindings(pattern, true, elem_ty, stmt.span, false);
                 self.resolve_block(body);
                 self.scopes.pop_scope();
             }
@@ -392,16 +361,8 @@ impl Resolver {
                 for arm in arms {
                     self.scopes.push_scope();
                     // Declare pattern bindings
-                    if let Some(name) = self.pattern_name(&arm.pattern) {
-                        let _ = self.scopes.declare(
-                            name,
-                            SymbolKind::Variable {
-                                mutable: false,
-                                ty: self.types.fresh_var(),
-                            },
-                            arm.span,
-                        );
-                    }
+                    let arm_ty = self.types.fresh_var();
+                    self.declare_pattern_bindings(&arm.pattern, false, arm_ty, arm.span, false);
                     if let Some(guard) = &arm.guard {
                         self.resolve_expr(guard);
                     }
@@ -472,6 +433,35 @@ impl Resolver {
                 self.resolve_expr(callee);
                 for arg in args {
                     self.resolve_expr(arg);
+                }
+                if let ExprKind::Identifier(ident) = &callee.kind
+                    && let Some(sym_id) = self.scopes.lookup(&ident.name)
+                    && let SymbolKind::Function {
+                        params, variadic, ..
+                    } = self.scopes.get(sym_id).kind.clone()
+                {
+                    let expected = params.len();
+                    let supplied = args.len();
+                    let verb = if supplied == 1 { "was" } else { "were" };
+                    if variadic.is_some() {
+                        if supplied < expected {
+                            self.errors.push(ResolveError {
+                                message: format!(
+                                    "[E0061] this function takes at least {expected} argument{} but {supplied} {verb} supplied",
+                                    if expected == 1 { "" } else { "s" }
+                                ),
+                                span: expr.span,
+                            });
+                        }
+                    } else if supplied != expected {
+                        self.errors.push(ResolveError {
+                            message: format!(
+                                "[E0061] this function takes {expected} argument{} but {supplied} {verb} supplied",
+                                if expected == 1 { "" } else { "s" }
+                            ),
+                            span: expr.span,
+                        });
+                    }
                 }
             }
             ExprKind::MethodCall { object, args, .. } => {
@@ -567,16 +557,8 @@ impl Resolver {
                 self.resolve_expr(scrutinee);
                 for arm in arms {
                     self.scopes.push_scope();
-                    if let Some(name) = self.pattern_name(&arm.pattern) {
-                        let _ = self.scopes.declare(
-                            name,
-                            SymbolKind::Variable {
-                                mutable: false,
-                                ty: self.types.fresh_var(),
-                            },
-                            arm.span,
-                        );
-                    }
+                    let arm_ty = self.types.fresh_var();
+                    self.declare_pattern_bindings(&arm.pattern, false, arm_ty, arm.span, false);
                     if let Some(guard) = &arm.guard {
                         self.resolve_expr(guard);
                     }
@@ -617,6 +599,7 @@ impl Resolver {
                 // Handler name resolved in the effects pass.
                 self.resolve_expr(body);
             }
+            ExprKind::Error => {}
             ExprKind::BlockExpr(block) => {
                 for stmt in &block.stmts {
                     self.resolve_stmt(stmt);
@@ -799,20 +782,122 @@ impl Resolver {
         }
     }
 
-    /// Extract the simple name from a pattern (for binding purposes).
-    fn pattern_name(&self, pattern: &agam_ast::pattern::Pattern) -> Option<String> {
+    /// Recursively declare all variable bindings introduced by a pattern
+    /// (identifiers, tuples, arrays, structs, enum variants, `name @ pat`, and typed patterns).
+    fn declare_pattern_bindings(
+        &mut self,
+        pattern: &agam_ast::pattern::Pattern,
+        mutable: bool,
+        ty: TypeId,
+        span: Span,
+        report_redeclare: bool,
+    ) {
+        use agam_ast::pattern::PatternKind;
         match &pattern.kind {
-            agam_ast::pattern::PatternKind::Identifier { name, .. } => Some(name.name.clone()),
-            _ => None, // Destructuring patterns handled in a later pass
+            PatternKind::Identifier {
+                name,
+                mutable: pat_mut,
+            } => {
+                if let Err(prev) = self.scopes.declare(
+                    name.name.clone(),
+                    SymbolKind::Variable {
+                        mutable: mutable || *pat_mut,
+                        ty,
+                    },
+                    span,
+                ) && report_redeclare
+                {
+                    let prev_sym = self.scopes.get(prev);
+                    self.errors.push(ResolveError {
+                        message: format!(
+                            "'{}' is already declared in this scope (previously at {:?})",
+                            name.name, prev_sym.span
+                        ),
+                        span,
+                    });
+                }
+            }
+            PatternKind::Tuple(elems) | PatternKind::Array(elems) => {
+                for elem in elems {
+                    let elem_ty = self.types.fresh_var();
+                    self.declare_pattern_bindings(elem, mutable, elem_ty, elem.span, report_redeclare);
+                }
+            }
+            PatternKind::Struct { fields, .. } => {
+                for field in fields {
+                    let field_ty = self.types.fresh_var();
+                    if let Some(sub) = &field.pattern {
+                        self.declare_pattern_bindings(sub, mutable, field_ty, sub.span, report_redeclare);
+                    } else if let Err(prev) = self.scopes.declare(
+                        field.name.name.clone(),
+                        SymbolKind::Variable {
+                            mutable,
+                            ty: field_ty,
+                        },
+                        field.span,
+                    ) && report_redeclare
+                    {
+                        let prev_sym = self.scopes.get(prev);
+                        self.errors.push(ResolveError {
+                            message: format!(
+                                "'{}' is already declared in this scope (previously at {:?})",
+                                field.name.name, prev_sym.span
+                            ),
+                            span: field.span,
+                        });
+                    }
+                }
+            }
+            PatternKind::Variant { fields, .. } => {
+                for field in fields {
+                    let field_ty = self.types.fresh_var();
+                    self.declare_pattern_bindings(field, mutable, field_ty, field.span, report_redeclare);
+                }
+            }
+            PatternKind::Binding { name, pattern: sub } => {
+                if let Err(prev) = self.scopes.declare(
+                    name.name.clone(),
+                    SymbolKind::Variable { mutable, ty },
+                    name.span,
+                ) && report_redeclare
+                {
+                    let prev_sym = self.scopes.get(prev);
+                    self.errors.push(ResolveError {
+                        message: format!(
+                            "'{}' is already declared in this scope (previously at {:?})",
+                            name.name, prev_sym.span
+                        ),
+                        span: name.span,
+                    });
+                }
+                self.declare_pattern_bindings(sub, mutable, ty, sub.span, report_redeclare);
+            }
+            PatternKind::Typed {
+                pattern: sub,
+                ty: pat_ty,
+            } => {
+                let resolved = self.resolve_type_expr_to_id(pat_ty);
+                self.declare_pattern_bindings(sub, mutable, resolved, sub.span, report_redeclare);
+            }
+            PatternKind::Or(alts) => {
+                if let Some(first) = alts.first() {
+                    self.declare_pattern_bindings(first, mutable, ty, first.span, report_redeclare);
+                }
+            }
+            PatternKind::Wildcard
+            | PatternKind::Literal(_)
+            | PatternKind::Range { .. }
+            | PatternKind::Rest => {}
         }
     }
 
     fn declare_builtin_functions(&mut self) {
-        for (name, params, return_ty) in self.builtin_function_signatures() {
+        for (name, params, variadic, return_ty) in self.builtin_function_signatures() {
             let _ = self.scopes.declare(
                 name.to_string(),
                 SymbolKind::Function {
                     params,
+                    variadic,
                     return_ty,
                     is_async: false,
                     generics: Vec::new(),
@@ -822,7 +907,9 @@ impl Resolver {
         }
     }
 
-    fn builtin_function_signatures(&self) -> Vec<(&'static str, Vec<TypeId>, TypeId)> {
+    fn builtin_function_signatures(
+        &self,
+    ) -> Vec<(&'static str, Vec<TypeId>, Option<TypeId>, TypeId)> {
         let any = self.types.any();
         let bool_ty = self.types.bool();
         let float_ty = self.types.f64();
@@ -831,33 +918,33 @@ impl Resolver {
         let unit_ty = self.types.unit();
 
         vec![
-            ("print", vec![any], unit_ty),
-            ("println", vec![any], unit_ty),
-            ("print_int", vec![int_ty], unit_ty),
-            ("print_str", vec![str_ty], unit_ty),
-            ("argc", Vec::new(), int_ty),
-            ("argv", vec![int_ty], str_ty),
-            ("parse_int", vec![str_ty], int_ty),
-            ("clock", Vec::new(), float_ty),
-            ("adam", vec![any], float_ty),
-            ("dataframe_mean", vec![any], float_ty),
-            ("tensor_checksum", vec![any], float_ty),
-            ("dataframe_build_sin", vec![any], any),
-            ("dataframe_filter_gt", vec![any], any),
-            ("dataframe_sort", vec![any], any),
-            ("dataframe_group_by", vec![any], any),
-            ("tensor_fill_rand", vec![any], any),
-            ("dense_layer", vec![any], any),
-            ("conv2d", vec![any], any),
-            ("dataframe_free", vec![any], unit_ty),
-            ("tensor_free", vec![any], unit_ty),
-            ("gpu_malloc", vec![int_ty], any),
-            ("gpu_free", vec![any], int_ty),
-            ("gpu_memcpy_to_device", vec![any, any, int_ty], int_ty),
-            ("gpu_memcpy_to_host", vec![any, any, int_ty], int_ty),
-            ("len", vec![any], int_ty),
-            ("has_next", vec![any], bool_ty),
-            ("next", vec![any], any),
+            ("print", Vec::new(), Some(any), unit_ty),
+            ("println", Vec::new(), Some(any), unit_ty),
+            ("print_int", vec![int_ty], None, unit_ty),
+            ("print_str", vec![str_ty], None, unit_ty),
+            ("argc", Vec::new(), None, int_ty),
+            ("argv", vec![int_ty], None, str_ty),
+            ("parse_int", vec![str_ty], None, int_ty),
+            ("clock", Vec::new(), None, float_ty),
+            ("adam", vec![any], None, float_ty),
+            ("dataframe_mean", vec![any], None, float_ty),
+            ("tensor_checksum", vec![any], None, float_ty),
+            ("dataframe_build_sin", vec![any], None, any),
+            ("dataframe_filter_gt", vec![any], None, any),
+            ("dataframe_sort", vec![any], None, any),
+            ("dataframe_group_by", vec![any], None, any),
+            ("tensor_fill_rand", vec![any], None, any),
+            ("dense_layer", vec![any], None, any),
+            ("conv2d", vec![any], None, any),
+            ("dataframe_free", vec![any], None, unit_ty),
+            ("tensor_free", vec![any], None, unit_ty),
+            ("gpu_malloc", vec![int_ty], None, any),
+            ("gpu_free", vec![any], None, int_ty),
+            ("gpu_memcpy_to_device", vec![any, any, int_ty], None, int_ty),
+            ("gpu_memcpy_to_host", vec![any, any, int_ty], None, int_ty),
+            ("len", vec![any], None, int_ty),
+            ("has_next", vec![any], None, bool_ty),
+            ("next", vec![any], None, any),
         ]
     }
 }
@@ -1027,6 +1114,14 @@ fn main():
         // and assigns to it; explicit `let x = 2` shadows it.
         let r = parse_and_resolve(
             "@lang.base\nfn outer():\n    x = 1\n    let assign_outer = ||:\n        x = 2\n    let shadow_inner = ||:\n        let x = 3\n        return x\n    return x\n",
+        );
+        assert!(r.errors.is_empty(), "unexpected errors: {:?}", r.errors);
+    }
+
+    #[test]
+    fn test_tuple_destructuring_bindings_resolve() {
+        let r = parse_and_resolve(
+            "@lang.advance\nfn main() -> i32 {\n    let (a, b) = (1, 2);\n    let (c, (d, _)) = (3, (4, 5));\n    return a + b + c + d;\n}\n",
         );
         assert!(r.errors.is_empty(), "unexpected errors: {:?}", r.errors);
     }

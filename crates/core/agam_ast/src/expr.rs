@@ -149,6 +149,9 @@ pub enum ExprKind {
 
     /// Handle an expression with an effect handler: `handle expr with handler_name`
     HandleWith { body: Box<Expr>, handler: Ident },
+
+    /// Error recovery placeholder node produced after a parse error.
+    Error,
 }
 
 /// A part of an f-string.

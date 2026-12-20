@@ -580,7 +580,7 @@ fn pattern_depth(pattern: &SimplePattern) -> usize {
                 .iter()
                 .map(pattern_depth)
                 .max()
-                .map_or(0, |depth| depth)
+                .unwrap_or(0)
         }
         _ => 1,
     }

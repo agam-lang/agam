@@ -23,6 +23,7 @@ pub enum SymbolKind {
     /// A function declaration.
     Function {
         params: Vec<TypeId>,
+        variadic: Option<TypeId>,
         return_ty: TypeId,
         is_async: bool,
         generics: Vec<String>,

@@ -39,6 +39,8 @@ pub struct HirLowering {
     active_generics: Vec<String>,
     /// Additional top-level functions generated during lowering (e.g. lambdas / closures).
     extra_functions: Vec<HirFunction>,
+    /// Return types of module-level functions collected in the pre-pass.
+    fn_ret_types: HashMap<String, agam_sema::symbol::TypeId>,
 }
 
 impl HirLowering {
@@ -52,6 +54,7 @@ impl HirLowering {
             enum_variants: HashMap::new(),
             active_generics: Vec::new(),
             extra_functions: Vec::new(),
+            fn_ret_types: HashMap::new(),
         }
     }
 
@@ -88,9 +91,10 @@ impl HirLowering {
 
     /// Lower a parsed AST module into HIR.
     pub fn lower_module(&mut self, module: &Module) -> HirModule {
-        // First pass: collect enum and struct layouts
+        // First pass: collect enum, struct layouts, and function return types
         let mut enum_layouts = HashMap::new();
         let mut struct_layouts = HashMap::new();
+        self.fn_ret_types.clear();
         for decl in &module.declarations {
             match &decl.kind {
                 DeclKind::Enum(e) => {
@@ -100,6 +104,14 @@ impl HirLowering {
                 DeclKind::Struct(s) => {
                     let layout = self.lower_struct_layout(s);
                     struct_layouts.insert(layout.name.clone(), layout);
+                }
+                DeclKind::Function(f) => {
+                    let ret_ty = f
+                        .return_type
+                        .as_ref()
+                        .map(|t| self.resolve_type_expr(t))
+                        .unwrap_or_else(|| self.types.unit());
+                    self.fn_ret_types.insert(f.name.name.clone(), ret_ty);
                 }
                 _ => {}
             }
@@ -170,7 +182,10 @@ impl HirLowering {
         }
     }
 
-    fn lower_struct_layout(&self, s: &StructDecl) -> HirStructLayout {
+    fn lower_struct_layout(&mut self, s: &StructDecl) -> HirStructLayout {
+        for field in &s.fields {
+            let _ = self.resolve_type_expr(&field.ty);
+        }
         HirStructLayout {
             name: s.name.name.clone(),
             fields: s
@@ -349,12 +364,23 @@ impl HirLowering {
                                 ty: self.types.i32(),
                                 kind: HirExprKind::IntLit(0),
                             });
-                    let loop_ty = start_val.ty;
-                    let end_name = format!("__end_{}", self.next_id);
+                    let loop_ty = match (self.types.get(start_val.ty), self.types.get(end_val.ty)) {
+                        (Type::Int(a), Type::Int(b)) if a != b => {
+                            if a.bits() >= b.bits() {
+                                start_val.ty
+                            } else {
+                                end_val.ty
+                            }
+                        }
+                        _ => start_val.ty,
+                    };
+                    let uid = self.next_id;
                     self.next_id += 1;
+                    let idx_name = format!("__range_idx_{uid}");
+                    let end_name = format!("__range_end_{uid}");
 
                     let var_init = HirStmt::Let {
-                        name: item_name.clone(),
+                        name: idx_name.clone(),
                         ty: loop_ty,
                         value: Some(start_val),
                         mutable: true,
@@ -380,20 +406,61 @@ impl HirLowering {
                             left: Box::new(HirExpr {
                                 id: self.fresh_id(),
                                 ty: loop_ty,
-                                kind: HirExprKind::Var(item_name.clone()),
+                                kind: HirExprKind::Var(idx_name.clone()),
                             }),
                             right: Box::new(HirExpr {
                                 id: self.fresh_id(),
                                 ty: loop_ty,
-                                kind: HirExprKind::Var(end_name),
+                                kind: HirExprKind::Var(end_name.clone()),
                             }),
                         },
+                    };
+
+                    let item_bind = HirStmt::Let {
+                        name: item_name.clone(),
+                        ty: loop_ty,
+                        value: Some(HirExpr {
+                            id: self.fresh_id(),
+                            ty: loop_ty,
+                            kind: HirExprKind::Var(idx_name.clone()),
+                        }),
+                        mutable: true,
                     };
 
                     self.push_scope();
                     self.bind_local(item_name.clone(), loop_ty);
                     let inner_block = self.lower_block(body);
                     self.pop_scope();
+
+                    let mut loop_stmts = vec![item_bind];
+                    loop_stmts.extend(inner_block.stmts);
+                    if *inclusive {
+                        let at_end = HirExpr {
+                            id: self.fresh_id(),
+                            ty: self.types.bool(),
+                            kind: HirExprKind::Binary {
+                                op: HirBinOp::Eq,
+                                left: Box::new(HirExpr {
+                                    id: self.fresh_id(),
+                                    ty: loop_ty,
+                                    kind: HirExprKind::Var(idx_name.clone()),
+                                }),
+                                right: Box::new(HirExpr {
+                                    id: self.fresh_id(),
+                                    ty: loop_ty,
+                                    kind: HirExprKind::Var(end_name),
+                                }),
+                            },
+                        };
+                        loop_stmts.push(HirStmt::If {
+                            condition: at_end,
+                            then_branch: HirBlock {
+                                stmts: vec![HirStmt::Break(None)],
+                                expr: None,
+                            },
+                            else_branch: None,
+                        });
+                    }
 
                     let increment = HirStmt::Expr(HirExpr {
                         id: self.fresh_id(),
@@ -402,7 +469,7 @@ impl HirLowering {
                             target: Box::new(HirExpr {
                                 id: self.fresh_id(),
                                 ty: loop_ty,
-                                kind: HirExprKind::Var(item_name.clone()),
+                                kind: HirExprKind::Var(idx_name.clone()),
                             }),
                             value: Box::new(HirExpr {
                                 id: self.fresh_id(),
@@ -412,7 +479,7 @@ impl HirLowering {
                                     left: Box::new(HirExpr {
                                         id: self.fresh_id(),
                                         ty: loop_ty,
-                                        kind: HirExprKind::Var(item_name),
+                                        kind: HirExprKind::Var(idx_name),
                                     }),
                                     right: Box::new(HirExpr {
                                         id: self.fresh_id(),
@@ -423,8 +490,6 @@ impl HirLowering {
                             }),
                         },
                     });
-
-                    let mut loop_stmts = inner_block.stmts;
                     loop_stmts.push(increment);
 
                     return HirStmt::Expr(HirExpr {
@@ -447,6 +512,151 @@ impl HirLowering {
                     });
                 }
 
+                let iter_expr = self.lower_expr(iterable);
+                let iter_ty = iter_expr.ty;
+                let elem_ty_opt = match self.types.get(iter_ty).clone() {
+                    Type::Slice(elem) | Type::Array { element: elem, .. } => Some(elem),
+                    _ => None,
+                };
+                if let Some(elem_ty) = elem_ty_opt {
+                    let uid = self.next_id;
+                    self.next_id += 1;
+                    let arr_name = format!("__arr_{uid}");
+                    let len_name = format!("__arr_len_{uid}");
+                    let idx_name = format!("__arr_idx_{uid}");
+                    let i64_ty = self.types.i64();
+
+                    let arr_init = HirStmt::Let {
+                        name: arr_name.clone(),
+                        ty: iter_ty,
+                        value: Some(iter_expr),
+                        mutable: false,
+                    };
+                    let len_init = HirStmt::Let {
+                        name: len_name.clone(),
+                        ty: i64_ty,
+                        value: Some(HirExpr {
+                            id: self.fresh_id(),
+                            ty: i64_ty,
+                            kind: HirExprKind::MethodCall {
+                                object: Box::new(HirExpr {
+                                    id: self.fresh_id(),
+                                    ty: iter_ty,
+                                    kind: HirExprKind::Var(arr_name.clone()),
+                                }),
+                                method: "len".into(),
+                                args: vec![],
+                            },
+                        }),
+                        mutable: false,
+                    };
+                    let idx_init = HirStmt::Let {
+                        name: idx_name.clone(),
+                        ty: i64_ty,
+                        value: Some(HirExpr {
+                            id: self.fresh_id(),
+                            ty: i64_ty,
+                            kind: HirExprKind::IntLit(0),
+                        }),
+                        mutable: true,
+                    };
+                    let condition = HirExpr {
+                        id: self.fresh_id(),
+                        ty: self.types.bool(),
+                        kind: HirExprKind::Binary {
+                            op: HirBinOp::Lt,
+                            left: Box::new(HirExpr {
+                                id: self.fresh_id(),
+                                ty: i64_ty,
+                                kind: HirExprKind::Var(idx_name.clone()),
+                            }),
+                            right: Box::new(HirExpr {
+                                id: self.fresh_id(),
+                                ty: i64_ty,
+                                kind: HirExprKind::Var(len_name),
+                            }),
+                        },
+                    };
+                    let item_bind = HirStmt::Let {
+                        name: item_name.clone(),
+                        ty: elem_ty,
+                        value: Some(HirExpr {
+                            id: self.fresh_id(),
+                            ty: elem_ty,
+                            kind: HirExprKind::Index {
+                                object: Box::new(HirExpr {
+                                    id: self.fresh_id(),
+                                    ty: iter_ty,
+                                    kind: HirExprKind::Var(arr_name),
+                                }),
+                                index: Box::new(HirExpr {
+                                    id: self.fresh_id(),
+                                    ty: i64_ty,
+                                    kind: HirExprKind::Var(idx_name.clone()),
+                                }),
+                            },
+                        }),
+                        mutable: true,
+                    };
+                    self.push_scope();
+                    self.bind_local(item_name, elem_ty);
+                    let inner_block = self.lower_block(body);
+                    self.pop_scope();
+
+                    let increment = HirStmt::Expr(HirExpr {
+                        id: self.fresh_id(),
+                        ty: i64_ty,
+                        kind: HirExprKind::Assign {
+                            target: Box::new(HirExpr {
+                                id: self.fresh_id(),
+                                ty: i64_ty,
+                                kind: HirExprKind::Var(idx_name.clone()),
+                            }),
+                            value: Box::new(HirExpr {
+                                id: self.fresh_id(),
+                                ty: i64_ty,
+                                kind: HirExprKind::Binary {
+                                    op: HirBinOp::Add,
+                                    left: Box::new(HirExpr {
+                                        id: self.fresh_id(),
+                                        ty: i64_ty,
+                                        kind: HirExprKind::Var(idx_name),
+                                    }),
+                                    right: Box::new(HirExpr {
+                                        id: self.fresh_id(),
+                                        ty: i64_ty,
+                                        kind: HirExprKind::IntLit(1),
+                                    }),
+                                },
+                            }),
+                        },
+                    });
+
+                    let mut loop_stmts = vec![item_bind];
+                    loop_stmts.extend(inner_block.stmts);
+                    loop_stmts.push(increment);
+
+                    return HirStmt::Expr(HirExpr {
+                        id: self.fresh_id(),
+                        ty: self.types.unit(),
+                        kind: HirExprKind::Block(HirBlock {
+                            stmts: vec![
+                                arr_init,
+                                len_init,
+                                idx_init,
+                                HirStmt::While {
+                                    condition,
+                                    body: HirBlock {
+                                        stmts: loop_stmts,
+                                        expr: inner_block.expr,
+                                    },
+                                },
+                            ],
+                            expr: None,
+                        }),
+                    });
+                }
+
                 let iter_name = format!("__iter_{}", self.next_id);
                 let iter_ty = self.types.fresh_var();
                 let item_ty = self.types.fresh_var();
@@ -455,7 +665,7 @@ impl HirLowering {
                 let iter_init = HirStmt::Let {
                     name: iter_name.clone(),
                     ty: iter_ty,
-                    value: Some(self.lower_expr(iterable)),
+                    value: Some(iter_expr),
                     mutable: true,
                 };
 
@@ -741,13 +951,23 @@ impl HirLowering {
                                 args: args.iter().map(|a| self.lower_expr(a)).collect(),
                             },
                         ),
-                        None => (
-                            self.types.fresh_var(),
-                            HirExprKind::Call {
-                                callee: Box::new(self.lower_expr(callee)),
-                                args: args.iter().map(|a| self.lower_expr(a)).collect(),
-                            },
-                        ),
+                        None => {
+                            let ret_ty = match &callee.kind {
+                                ExprKind::Identifier(ident) => self
+                                    .fn_ret_types
+                                    .get(&ident.name)
+                                    .copied()
+                                    .unwrap_or_else(|| self.types.fresh_var()),
+                                _ => self.types.fresh_var(),
+                            };
+                            (
+                                ret_ty,
+                                HirExprKind::Call {
+                                    callee: Box::new(self.lower_expr(callee)),
+                                    args: args.iter().map(|a| self.lower_expr(a)).collect(),
+                                },
+                            )
+                        }
                     }
                 }
             }
@@ -790,21 +1010,199 @@ impl HirLowering {
                     )
                 }
                 None => {
-                    let obj_hir = self.lower_expr(object);
-                    let args_hir: Vec<HirExpr> = args.iter().map(|a| self.lower_expr(a)).collect();
-                    let ret_ty = if method.name == "len" && args_hir.is_empty() {
-                        self.types.i64()
+                    if method.name == "reduce"
+                        && args.len() == 2
+                        && let ExprKind::Range {
+                            start,
+                            end,
+                            inclusive,
+                        } = &object.kind
+                        && let ExprKind::Lambda { params, body, .. } = &args[1].kind
+                        && params.len() == 2
+                    {
+                        let init_val = self.lower_expr(&args[0]);
+                        let acc_ty = init_val.ty;
+                        let start_val = start
+                            .as_ref()
+                            .map(|s| self.lower_expr(s))
+                            .unwrap_or_else(|| HirExpr {
+                                id: self.fresh_id(),
+                                ty: self.types.i32(),
+                                kind: HirExprKind::IntLit(0),
+                            });
+                        let end_val = end
+                            .as_ref()
+                            .map(|e| self.lower_expr(e))
+                            .unwrap_or_else(|| HirExpr {
+                                id: self.fresh_id(),
+                                ty: self.types.i32(),
+                                kind: HirExprKind::IntLit(0),
+                            });
+                        let loop_ty =
+                            match (self.types.get(start_val.ty), self.types.get(end_val.ty)) {
+                                (Type::Int(a), Type::Int(b)) if a != b => {
+                                    if a.bits() >= b.bits() {
+                                        start_val.ty
+                                    } else {
+                                        end_val.ty
+                                    }
+                                }
+                                _ => start_val.ty,
+                            };
+                        let uid = self.next_id;
+                        self.next_id += 1;
+                        let idx_name = format!("__range_idx_{uid}");
+                        let end_name = format!("__range_end_{uid}");
+                        let acc_var = format!("__reduce_acc_{uid}");
+                        let acc_param = params[0].name.name.clone();
+                        let elem_param = params[1].name.name.clone();
+
+                        let condition = HirExpr {
+                            id: self.fresh_id(),
+                            ty: self.types.bool(),
+                            kind: HirExprKind::Binary {
+                                op: if *inclusive {
+                                    HirBinOp::LtEq
+                                } else {
+                                    HirBinOp::Lt
+                                },
+                                left: Box::new(HirExpr {
+                                    id: self.fresh_id(),
+                                    ty: loop_ty,
+                                    kind: HirExprKind::Var(idx_name.clone()),
+                                }),
+                                right: Box::new(HirExpr {
+                                    id: self.fresh_id(),
+                                    ty: loop_ty,
+                                    kind: HirExprKind::Var(end_name.clone()),
+                                }),
+                            },
+                        };
+
+                        self.push_scope();
+                        self.bind_local(acc_param.clone(), acc_ty);
+                        self.bind_local(elem_param.clone(), loop_ty);
+                        let body_hir = self.lower_expr(body);
+                        self.pop_scope();
+
+                        let loop_body = HirBlock {
+                            stmts: vec![
+                                HirStmt::Let {
+                                    name: acc_param,
+                                    ty: acc_ty,
+                                    value: Some(HirExpr {
+                                        id: self.fresh_id(),
+                                        ty: acc_ty,
+                                        kind: HirExprKind::Var(acc_var.clone()),
+                                    }),
+                                    mutable: false,
+                                },
+                                HirStmt::Let {
+                                    name: elem_param,
+                                    ty: loop_ty,
+                                    value: Some(HirExpr {
+                                        id: self.fresh_id(),
+                                        ty: loop_ty,
+                                        kind: HirExprKind::Var(idx_name.clone()),
+                                    }),
+                                    mutable: false,
+                                },
+                                HirStmt::Expr(HirExpr {
+                                    id: self.fresh_id(),
+                                    ty: acc_ty,
+                                    kind: HirExprKind::Assign {
+                                        target: Box::new(HirExpr {
+                                            id: self.fresh_id(),
+                                            ty: acc_ty,
+                                            kind: HirExprKind::Var(acc_var.clone()),
+                                        }),
+                                        value: Box::new(body_hir),
+                                    },
+                                }),
+                                HirStmt::Expr(HirExpr {
+                                    id: self.fresh_id(),
+                                    ty: loop_ty,
+                                    kind: HirExprKind::Assign {
+                                        target: Box::new(HirExpr {
+                                            id: self.fresh_id(),
+                                            ty: loop_ty,
+                                            kind: HirExprKind::Var(idx_name.clone()),
+                                        }),
+                                        value: Box::new(HirExpr {
+                                            id: self.fresh_id(),
+                                            ty: loop_ty,
+                                            kind: HirExprKind::Binary {
+                                                op: HirBinOp::Add,
+                                                left: Box::new(HirExpr {
+                                                    id: self.fresh_id(),
+                                                    ty: loop_ty,
+                                                    kind: HirExprKind::Var(idx_name.clone()),
+                                                }),
+                                                right: Box::new(HirExpr {
+                                                    id: self.fresh_id(),
+                                                    ty: loop_ty,
+                                                    kind: HirExprKind::IntLit(1),
+                                                }),
+                                            },
+                                        }),
+                                    },
+                                }),
+                            ],
+                            expr: None,
+                        };
+
+                        (
+                            acc_ty,
+                            HirExprKind::Block(HirBlock {
+                                stmts: vec![
+                                    HirStmt::Let {
+                                        name: idx_name,
+                                        ty: loop_ty,
+                                        value: Some(start_val),
+                                        mutable: true,
+                                    },
+                                    HirStmt::Let {
+                                        name: end_name,
+                                        ty: loop_ty,
+                                        value: Some(end_val),
+                                        mutable: false,
+                                    },
+                                    HirStmt::Let {
+                                        name: acc_var.clone(),
+                                        ty: acc_ty,
+                                        value: Some(init_val),
+                                        mutable: true,
+                                    },
+                                    HirStmt::While {
+                                        condition,
+                                        body: loop_body,
+                                    },
+                                ],
+                                expr: Some(Box::new(HirExpr {
+                                    id: self.fresh_id(),
+                                    ty: acc_ty,
+                                    kind: HirExprKind::Var(acc_var),
+                                })),
+                            }),
+                        )
                     } else {
-                        self.types.fresh_var()
-                    };
-                    (
-                        ret_ty,
-                        HirExprKind::MethodCall {
-                            object: Box::new(obj_hir),
-                            method: method.name.clone(),
-                            args: args_hir,
-                        },
-                    )
+                        let obj_hir = self.lower_expr(object);
+                        let args_hir: Vec<HirExpr> =
+                            args.iter().map(|a| self.lower_expr(a)).collect();
+                        let ret_ty = if method.name == "len" && args_hir.is_empty() {
+                            self.types.i64()
+                        } else {
+                            self.types.fresh_var()
+                        };
+                        (
+                            ret_ty,
+                            HirExprKind::MethodCall {
+                                object: Box::new(obj_hir),
+                                method: method.name.clone(),
+                                args: args_hir,
+                            },
+                        )
+                    }
                 }
             },
 
@@ -1212,7 +1610,20 @@ impl HirLowering {
             }
             agam_ast::types::TypeExprKind::SelfType => self.types.fresh_var(),
             agam_ast::types::TypeExprKind::Never => self.types.never(),
-            agam_ast::types::TypeExprKind::Refined { base, .. } => self.resolve_type_expr(base),
+            agam_ast::types::TypeExprKind::Refined { base, predicate } => {
+                let pred_span = predicate.span;
+                let base_id = self.resolve_type_expr(base);
+                let _ = base_id;
+                let msg = format!(
+                    "error[E0180]: refinement types are parsed but not checked \
+                     (span {}..{}, predicate span {}..{}): this predicate would be silently ignored",
+                    ty.span.start, ty.span.end, pred_span.start, pred_span.end
+                );
+                if !self.diagnostics.contains(&msg) {
+                    self.diagnostics.push(msg);
+                }
+                self.types.error()
+            }
             _ => self.types.fresh_var(),
         }
     }
@@ -1315,7 +1726,23 @@ impl HirLowering {
                 self.types.str()
             }
             _ if left.ty == self.types.f64() || right.ty == self.types.f64() => self.types.f64(),
-            _ => left.ty,
+            _ => match (self.types.get(left.ty), self.types.get(right.ty)) {
+                (Type::Int(a), Type::Int(b)) if a != b => {
+                    if a.bits() >= b.bits() {
+                        left.ty
+                    } else {
+                        right.ty
+                    }
+                }
+                (Type::UInt(a), Type::UInt(b)) if a != b => {
+                    if a.bits() >= b.bits() {
+                        left.ty
+                    } else {
+                        right.ty
+                    }
+                }
+                _ => left.ty,
+            },
         }
     }
 
@@ -1978,9 +2405,15 @@ mod tests {
             HirStmt::Expr(expr) => match &expr.kind {
                 HirExprKind::Block(block) => {
                     assert_eq!(block.stmts.len(), 3);
-                    assert!(matches!(&block.stmts[0], HirStmt::Let { name, .. } if name == "i"));
+                    assert!(
+                        matches!(&block.stmts[0], HirStmt::Let { name, .. } if name.starts_with("__range_idx_"))
+                    );
                     assert!(matches!(&block.stmts[1], HirStmt::Let { .. }));
-                    assert!(matches!(&block.stmts[2], HirStmt::While { .. }));
+                    assert!(matches!(
+                        &block.stmts[2],
+                        HirStmt::While { body, .. }
+                            if matches!(&body.stmts[0], HirStmt::Let { name, .. } if name == "i")
+                    ));
                 }
                 _ => panic!("expected Block expression for for-loop desugaring"),
             },
@@ -2004,5 +2437,31 @@ mod tests {
         assert_eq!(lambda_func.params.len(), 2);
         assert_eq!(lambda_func.params[0].name, "x");
         assert_eq!(lambda_func.params[1].name, "y");
+    }
+
+    #[test]
+    fn test_hir_range_reduce_desugaring() {
+        let (hir, diagnostics) = lower_source_with_diagnostics(
+            "fn sum_range() -> i32 { return (0..10).reduce(0, |acc, x| acc + x); }",
+        );
+        assert!(diagnostics.is_empty(), "diagnostics: {:?}", diagnostics);
+        // No synthetic __lambda_ function should be generated for inlined range.reduce.
+        assert_eq!(hir.functions.len(), 1, "unexpected extra functions: {:?}", hir.functions.iter().map(|f| &f.name).collect::<Vec<_>>());
+        match &hir.functions[0].body.stmts[0] {
+            HirStmt::Return(Some(expr)) => match &expr.kind {
+                HirExprKind::Block(block) => {
+                    assert!(
+                        block
+                            .stmts
+                            .iter()
+                            .any(|s| matches!(s, HirStmt::While { .. })),
+                        "expected desugared While loop in range.reduce block"
+                    );
+                    assert!(block.expr.is_some(), "expected accumulator tail expression");
+                }
+                other => panic!("expected Block expression for range.reduce, got {other:?}"),
+            },
+            other => panic!("expected Return statement, got {other:?}"),
+        }
     }
 }

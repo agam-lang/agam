@@ -261,11 +261,13 @@ impl DynamicLibrary {
             })?;
 
             // Clear previous dlerror
-            let _ = libc::dlerror();
+            unsafe {
+                let _ = libc::dlerror();
+            }
 
-            let sym = libc::dlsym(self.handle, c_name.as_ptr());
+            let sym = unsafe { libc::dlsym(self.handle, c_name.as_ptr()) };
             if sym.is_null() {
-                let err_msg = {
+                let err_msg = unsafe {
                     let err_ptr = libc::dlerror();
                     if err_ptr.is_null() {
                         format!("Symbol '{}' not found or is NULL", symbol_name)

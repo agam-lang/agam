@@ -715,6 +715,7 @@ const RT_PRINT_U64: &str = "__agam_jit_print_u64";
 const RT_PRINT_F64: &str = "__agam_jit_print_f64";
 const RT_PRINT_STR: &str = "__agam_jit_print_str";
 const RT_PRINT_BOOL: &str = "__agam_jit_print_bool";
+const RT_PRINT_SPACE: &str = "__agam_jit_print_space";
 const RT_PRINT_NEWLINE: &str = "__agam_jit_print_newline";
 const RT_ARGC: &str = "__agam_jit_argc";
 const RT_ARGV: &str = "__agam_jit_argv";
@@ -1414,7 +1415,7 @@ impl AgamJit {
                     )
                 }
             }
-            Op::ArrayAlloc { len, cap, .. } => {
+            Op::ArrayAlloc { elem_ty, len, cap } => {
                 let i64_ty = JitType::Int {
                     bits: 64,
                     signed: true,
@@ -1433,13 +1434,15 @@ impl AgamJit {
                     i64_ty,
                     mem_flags,
                 )?;
+                let elem_size = agam_mir::ir::scalar_elem_byte_size(*elem_ty);
+                let es64 = builder.ins().iconst(types::I64, elem_size);
                 let fn_id = self.runtime_func_id(
                     RT_ARRAY_ALLOC,
-                    &[i64_ty, i64_ty],
+                    &[i64_ty, i64_ty, i64_ty],
                     Some(JitType::OpaquePtr),
                 )?;
                 let fn_ref = self.module.declare_func_in_func(fn_id, builder.func);
-                let call_inst = builder.ins().call(fn_ref, &[len64, cap64]);
+                let call_inst = builder.ins().call(fn_ref, &[len64, cap64, es64]);
                 Ok(builder.inst_results(call_inst)[0])
             }
             Op::ArrayLen { object } => {
@@ -1636,14 +1639,7 @@ impl AgamJit {
             }
             Op::Syscall { .. } => {
                 emit_jit_syscall_warning();
-                Ok(default_value(
-                    builder,
-                    JitType::Int {
-                        bits: 64,
-                        signed: true,
-                    },
-                    pointer_type,
-                ))
+                Err(format_jit_syscall_warning())
             }
         }
     }
@@ -1832,7 +1828,12 @@ impl AgamJit {
         values: &HashMap<ValueId, Value>,
         args: &[ValueId],
     ) -> Result<(), String> {
-        for arg in args {
+        for (idx, arg) in args.iter().enumerate() {
+            if idx > 0 {
+                let space_fn = self.runtime_func_id(RT_PRINT_SPACE, &[], None)?;
+                let space_ref = self.module.declare_func_in_func(space_fn, builder.func);
+                builder.ins().call(space_ref, &[]);
+            }
             let value = lookup_value(values, *arg)?;
             let ty = value_type(layout, *arg);
             match ty {
@@ -2343,6 +2344,7 @@ fn register_runtime_symbols(builder: &mut JITBuilder) {
     builder.symbol(RT_PRINT_F64, rt_print_f64 as *const u8);
     builder.symbol(RT_PRINT_STR, rt_print_str as *const u8);
     builder.symbol(RT_PRINT_BOOL, rt_print_bool as *const u8);
+    builder.symbol(RT_PRINT_SPACE, rt_print_space as *const u8);
     builder.symbol(RT_PRINT_NEWLINE, rt_print_newline as *const u8);
     builder.symbol(RT_ARGC, rt_argc as *const u8);
     builder.symbol(RT_ARGV, rt_argv as *const u8);
@@ -2489,7 +2491,7 @@ unsafe fn call_zero_arg_function(
 }
 
 fn analyze_module(module: &MirModule) -> HashMap<String, FunctionLayout> {
-    let return_types: HashMap<String, JitType> = module
+    let mut return_types: HashMap<String, JitType> = module
         .functions
         .iter()
         .map(|func| {
@@ -2503,11 +2505,44 @@ fn analyze_module(module: &MirModule) -> HashMap<String, FunctionLayout> {
         })
         .collect();
 
-    module
+    let mut layouts: HashMap<String, FunctionLayout> = module
         .functions
         .iter()
         .map(|func| (func.name.clone(), analyze_function(func, &return_types)))
-        .collect()
+        .collect();
+
+    let mut changed = false;
+    for func in &module.functions {
+        if let Some(layout) = layouts.get(&func.name) {
+            for block in &func.blocks {
+                if let Terminator::Return(ret_val) = &block.terminator {
+                    let ret_ty = value_type(layout, *ret_val);
+                    if ret_ty == JitType::OpaquePtr
+                        && return_types.get(&func.name) != Some(&JitType::OpaquePtr)
+                    {
+                        return_types.insert(func.name.clone(), JitType::OpaquePtr);
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    if changed {
+        layouts = module
+            .functions
+            .iter()
+            .map(|func| {
+                let mut l = analyze_function(func, &return_types);
+                if let Some(&rt) = return_types.get(&func.name)
+                    && rt == JitType::OpaquePtr
+                {
+                    l.return_ty = JitType::OpaquePtr;
+                }
+                (func.name.clone(), l)
+            })
+            .collect();
+    }
+    layouts
 }
 
 pub fn analyze_call_cache(module: &MirModule, options: &JitOptions) -> CallCacheAnalysis {
@@ -4328,6 +4363,10 @@ extern "C" fn rt_print_bool(value: u8) {
     emit_runtime_output(if value == 0 { "false" } else { "true" });
 }
 
+extern "C" fn rt_print_space() {
+    emit_runtime_output(" ");
+}
+
 extern "C" fn rt_print_newline() {
     emit_runtime_output("\n");
 }
@@ -4339,7 +4378,7 @@ extern "C" fn rt_free(value: *const c_char) {
 }
 
 unsafe extern "C" {
-    fn malloc(size: usize) -> *mut c_char;
+    fn malloc(size: usize) -> *mut std::ffi::c_void;
     fn snprintf(s: *mut c_char, n: usize, format: *const c_char, ...) -> i32;
     fn strtod(nptr: *const c_char, endptr: *mut *mut c_char) -> f64;
 }
@@ -4347,7 +4386,7 @@ unsafe extern "C" {
 fn alloc_c_string_bytes(bytes: &[u8]) -> *const c_char {
     let total = bytes.len() + 1;
     unsafe {
-        let ptr = malloc(total);
+        let ptr = malloc(total) as *mut c_char;
         if ptr.is_null() {
             return std::ptr::null();
         }
@@ -4392,7 +4431,7 @@ extern "C" fn rt_float_to_str(value: f64) -> *const c_char {
         return alloc_c_string_bytes(if neg { b"-0" } else { b"0" });
     }
     unsafe {
-        let buf = malloc(64);
+        let buf = malloc(64) as *mut c_char;
         if buf.is_null() {
             return std::ptr::null();
         }
@@ -4422,17 +4461,21 @@ struct JitArrayHeader {
     refcount: u64,
     len: i64,
     cap: i64,
-    data: *mut i64,
+    elem_size: i64,
+    data: *mut u8,
 }
 
-extern "C" fn rt_array_alloc(len: i64, cap: i64) -> *mut JitArrayHeader {
+extern "C" fn rt_array_alloc(len: i64, cap: i64, elem_size: i64) -> *mut JitArrayHeader {
     let eff_cap = cap.max(len);
-    let data_vec = vec![0i64; eff_cap.max(1) as usize].into_boxed_slice();
-    let data_ptr = Box::into_raw(data_vec) as *mut i64;
+    let eff_es = if elem_size > 0 { elem_size } else { 8 };
+    let byte_len = (eff_cap.max(1) as usize) * (eff_es as usize);
+    let data_vec = vec![0u8; byte_len].into_boxed_slice();
+    let data_ptr = Box::into_raw(data_vec) as *mut u8;
     let hdr = Box::new(JitArrayHeader {
         refcount: 1,
         len,
         cap: eff_cap,
+        elem_size: eff_es,
         data: data_ptr,
     });
     Box::into_raw(hdr)
@@ -4471,9 +4514,11 @@ extern "C" fn rt_array_ensure_unique(ptr: *mut JitArrayHeader) -> *mut JitArrayH
         (*ptr).refcount -= 1;
         let len = (*ptr).len;
         let cap = (*ptr).cap;
-        let new_hdr = rt_array_alloc(len, cap);
+        let elem_size = (*ptr).elem_size;
+        let new_hdr = rt_array_alloc(len, cap, elem_size);
         if len > 0 {
-            std::ptr::copy_nonoverlapping((*ptr).data, (*new_hdr).data, len as usize);
+            let bytes = (len as usize) * (elem_size as usize);
+            std::ptr::copy_nonoverlapping((*ptr).data, (*new_hdr).data, bytes);
         }
         new_hdr
     }
@@ -4483,13 +4528,29 @@ extern "C" fn rt_array_get(ptr: *const JitArrayHeader, idx: i64) -> i64 {
     if ptr.is_null() {
         return 0;
     }
-    unsafe { *(*ptr).data.add(idx as usize) }
+    unsafe {
+        let es = (*ptr).elem_size;
+        let p = (*ptr).data.add((idx as usize) * (es as usize));
+        match es {
+            1 => *(p as *const i8) as i64,
+            2 => (p as *const i16).read_unaligned() as i64,
+            4 => (p as *const i32).read_unaligned() as i64,
+            _ => (p as *const i64).read_unaligned(),
+        }
+    }
 }
 
 extern "C" fn rt_array_set(ptr: *mut JitArrayHeader, idx: i64, val: i64) {
     if !ptr.is_null() {
         unsafe {
-            *(*ptr).data.add(idx as usize) = val;
+            let es = (*ptr).elem_size;
+            let p = (*ptr).data.add((idx as usize) * (es as usize));
+            match es {
+                1 => *(p as *mut u8) = val as u8,
+                2 => (p as *mut i16).write_unaligned(val as i16),
+                4 => (p as *mut i32).write_unaligned(val as i32),
+                _ => (p as *mut i64).write_unaligned(val),
+            }
         }
     }
 }
@@ -5880,12 +5941,11 @@ fn main() -> i32:
         )]);
 
         let compiled = CompiledJitModule::compile(&module, JitOptions::default());
-        assert!(compiled.is_ok());
+        assert!(compiled.is_err(), "Op::Syscall must fail in Cranelift JIT instead of silently returning 0");
         assert!(syscall_warning_count() > before_count);
-        if let Ok(c) = compiled {
-            let res = c.run_function("main", &[]);
-            assert_eq!(res, Ok(JitValue::Int(0)));
-        }
+        let err = compiled.err().unwrap_or_default();
+        assert!(err.contains("Op::Syscall"), "unexpected error: {err}");
+        assert!(err.contains("LLVM AOT"), "unexpected error: {err}");
     }
 
     #[test]

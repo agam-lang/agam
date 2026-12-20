@@ -51,12 +51,36 @@ impl<'src> Lexer<'src> {
         lexer
     }
 
-    /// Detect the mode from the first line (e.g., `@lang.base`)
+    /// Detect the mode from the first directive (e.g., `@lang.base`), skipping
+    /// leading whitespace, BOM, line comments (`#`, `//`), and block comments (`/* */`).
     fn detect_mode(&mut self) {
         let saved_pos = self.cursor.pos();
-        // Skip BOM or initial whitespaces
-        self.cursor
-            .eat_while(|c| c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\u{FEFF}');
+        loop {
+            self.cursor
+                .eat_while(|c| c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\u{FEFF}');
+            if self.cursor.starts_with("//") || self.cursor.starts_with("#") {
+                self.cursor.eat_while(|c| c != '\n');
+            } else if self.cursor.starts_with("/*") {
+                self.cursor.advance();
+                self.cursor.advance();
+                let mut depth = 1usize;
+                while depth > 0 && !self.cursor.is_eof() {
+                    if self.cursor.starts_with("/*") {
+                        self.cursor.advance();
+                        self.cursor.advance();
+                        depth += 1;
+                    } else if self.cursor.starts_with("*/") {
+                        self.cursor.advance();
+                        self.cursor.advance();
+                        depth -= 1;
+                    } else {
+                        self.cursor.advance();
+                    }
+                }
+            } else {
+                break;
+            }
+        }
 
         if self.cursor.starts_with("@lang.base.dynamic") {
             self.mode = SyntaxMode::BaseDynamic;
@@ -998,5 +1022,20 @@ mod tests {
             dedent_count, 1,
             "outer `:` block must emit 1 Dedent: {tokens:?}"
         );
+    }
+
+    #[test]
+    fn test_detect_mode_skips_leading_comments() {
+        let cases = [
+            ("// file header\n@lang.advance\nfn main() {}\n", SyntaxMode::Advance),
+            ("# shebang-style comment\n@lang.advance\nfn main() {}\n", SyntaxMode::Advance),
+            ("/* block\n   comment */\n@lang.advance\nfn main() {}\n", SyntaxMode::Advance),
+            ("/* outer /* nested */ comment */\n// line\n@lang.base.dynamic\nfn main():\n    pass\n", SyntaxMode::BaseDynamic),
+            ("# header\n\n// another\n@lang.base\nfn main():\n    pass\n", SyntaxMode::BaseStatic),
+        ];
+        for (src, expected) in cases {
+            let lexer = Lexer::new(src, SourceId(0));
+            assert_eq!(lexer.mode, expected, "wrong mode detected for:\n{src}");
+        }
     }
 }

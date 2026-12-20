@@ -1255,13 +1255,8 @@ impl Parser {
         // lookahead pattern (the `field:` part).  Dotted paths are unambiguous.
         if self.peek_kind() == TokenKind::LBrace {
             let is_struct_literal = match &left.kind {
-                ExprKind::FieldAccess { .. } => true,
-                ExprKind::Identifier(_) => {
-                    // Look ahead: `{ Identifier Colon` or `{ StringLiteral Colon`
-                    // means struct literal, not a block
-                    let first = self.peek_at(1);
-                    (first == TokenKind::Identifier || first == TokenKind::StringLiteral)
-                        && self.peek_at(2) == TokenKind::Colon
+                ExprKind::FieldAccess { .. } | ExprKind::Identifier(_) => {
+                    self.looks_like_struct_literal()
                 }
                 _ => false,
             };
