@@ -455,6 +455,11 @@ impl MirLowering {
             } => {
                 if let HirExprKind::Var(type_name) = &object.kind {
                     let qualified = format!("{type_name}::{method}");
+                    if let Some(&tag) = self.variant_tags.get(&qualified) {
+                        let payload: Vec<ValueId> =
+                            args.iter().map(|a| self.lower_expr(a)).collect();
+                        return self.emit(ty, Op::EnumConstruct { tag, payload });
+                    }
                     if self.known_methods.values().any(|q| q == &qualified) {
                         let arg_vals: Vec<ValueId> =
                             args.iter().map(|a| self.lower_expr(a)).collect();
