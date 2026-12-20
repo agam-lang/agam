@@ -522,7 +522,6 @@ fn analyze_function(
                 Op::LoadLocal(name) => {
                     if let Some(sname) = layout.local_struct_names.get(name).cloned() {
                         layout.value_struct_names.insert(instr.result, sname);
-                        layout.value_types.insert(instr.result, LlvmType::Struct);
                     }
                 }
                 Op::Copy(src) => {
@@ -831,6 +830,15 @@ fn analyze_function(
         }
 
         if !changed {
+            break;
+        }
+    }
+
+    for block in &func.blocks {
+        if let Terminator::Return(ret_val) = &block.terminator
+            && value_type(&layout, *ret_val) == LlvmType::OpaquePtr
+        {
+            layout.return_ty = LlvmType::OpaquePtr;
             break;
         }
     }
@@ -1970,10 +1978,10 @@ impl LlvmEmitter {
         }
         if uses_array_rt {
             output.push_str(
-                "%AgamArray = type { i64, i64, i64, i64* }\n\n\
-                 define i8* @agam_array_alloc(i64 %len, i64 %cap) {\n\
+                "%AgamArray = type { i64, i64, i64, i64, i8* }\n\n\
+                 define i8* @agam_array_alloc(i64 %len, i64 %cap, i64 %elem_size) {\n\
                  entry:\n\
-                   %raw = call i8* @malloc(i64 32)\n\
+                   %raw = call i8* @malloc(i64 40)\n\
                    %arr = bitcast i8* %raw to %AgamArray*\n\
                    %rc_p = getelementptr inbounds %AgamArray, %AgamArray* %arr, i32 0, i32 0\n\
                    store i64 1, i64* %rc_p\n\
@@ -1983,12 +1991,15 @@ impl LlvmEmitter {
                    %eff_cap = select i1 %cap_lt, i64 %len, i64 %cap\n\
                    %cap_p = getelementptr inbounds %AgamArray, %AgamArray* %arr, i32 0, i32 2\n\
                    store i64 %eff_cap, i64* %cap_p\n\
+                   %es_pos = icmp sgt i64 %elem_size, 0\n\
+                   %eff_es = select i1 %es_pos, i64 %elem_size, i64 8\n\
+                   %es_p = getelementptr inbounds %AgamArray, %AgamArray* %arr, i32 0, i32 3\n\
+                   store i64 %eff_es, i64* %es_p\n\
                    %cap_pos = icmp sgt i64 %eff_cap, 0\n\
                    %alloc_n = select i1 %cap_pos, i64 %eff_cap, i64 1\n\
-                   %data_raw = call i8* @calloc(i64 %alloc_n, i64 8)\n\
-                   %data_p = bitcast i8* %data_raw to i64*\n\
-                   %dp_field = getelementptr inbounds %AgamArray, %AgamArray* %arr, i32 0, i32 3\n\
-                   store i64* %data_p, i64** %dp_field\n\
+                   %data_p = call i8* @calloc(i64 %alloc_n, i64 %eff_es)\n\
+                   %dp_field = getelementptr inbounds %AgamArray, %AgamArray* %arr, i32 0, i32 4\n\
+                   store i8* %data_p, i8** %dp_field\n\
                    ret i8* %raw\n\
                  }\n\n\
                  define i64 @agam_array_len(i8* %ptr) {\n\
@@ -2036,22 +2047,94 @@ impl LlvmEmitter {
                    %len = load i64, i64* %len_p\n\
                    %cap_p = getelementptr inbounds %AgamArray, %AgamArray* %arr, i32 0, i32 2\n\
                    %cap = load i64, i64* %cap_p\n\
-                   %new_raw = call i8* @agam_array_alloc(i64 %len, i64 %cap)\n\
+                   %es_p = getelementptr inbounds %AgamArray, %AgamArray* %arr, i32 0, i32 3\n\
+                   %es = load i64, i64* %es_p\n\
+                   %new_raw = call i8* @agam_array_alloc(i64 %len, i64 %cap, i64 %es)\n\
                    %has_elems = icmp sgt i64 %len, 0\n\
                    br i1 %has_elems, label %do_copy, label %ret_new\n\
                  do_copy:\n\
                    %new_arr = bitcast i8* %new_raw to %AgamArray*\n\
-                   %src_dp_f = getelementptr inbounds %AgamArray, %AgamArray* %arr, i32 0, i32 3\n\
-                   %src_dp = load i64*, i64** %src_dp_f\n\
-                   %dst_dp_f = getelementptr inbounds %AgamArray, %AgamArray* %new_arr, i32 0, i32 3\n\
-                   %dst_dp = load i64*, i64** %dst_dp_f\n\
-                   %src_i8 = bitcast i64* %src_dp to i8*\n\
-                   %dst_i8 = bitcast i64* %dst_dp to i8*\n\
-                   %bytes = mul i64 %len, 8\n\
+                   %src_dp_f = getelementptr inbounds %AgamArray, %AgamArray* %arr, i32 0, i32 4\n\
+                   %src_i8 = load i8*, i8** %src_dp_f\n\
+                   %dst_dp_f = getelementptr inbounds %AgamArray, %AgamArray* %new_arr, i32 0, i32 4\n\
+                   %dst_i8 = load i8*, i8** %dst_dp_f\n\
+                   %bytes = mul i64 %len, %es\n\
                    %u_cp = call i8* @memcpy(i8* %dst_i8, i8* %src_i8, i64 %bytes)\n\
                    br label %ret_new\n\
                  ret_new:\n\
                    ret i8* %new_raw\n\
+                 }\n\n\
+                 define i64 @agam_array_get_i64(i8* %ptr, i64 %idx) {\n\
+                 entry:\n\
+                   %arr = bitcast i8* %ptr to %AgamArray*\n\
+                   %es_p = getelementptr inbounds %AgamArray, %AgamArray* %arr, i32 0, i32 3\n\
+                   %es = load i64, i64* %es_p\n\
+                   %dp_f = getelementptr inbounds %AgamArray, %AgamArray* %arr, i32 0, i32 4\n\
+                   %dp = load i8*, i8** %dp_f\n\
+                   %off = mul i64 %idx, %es\n\
+                   %ep = getelementptr inbounds i8, i8* %dp, i64 %off\n\
+                   %is1 = icmp eq i64 %es, 1\n\
+                   br i1 %is1, label %l1, label %c2\n\
+                 l1:\n\
+                   %v1 = load i8, i8* %ep\n\
+                   %r1 = sext i8 %v1 to i64\n\
+                   ret i64 %r1\n\
+                 c2:\n\
+                   %is2 = icmp eq i64 %es, 2\n\
+                   br i1 %is2, label %l2, label %c4\n\
+                 l2:\n\
+                   %p2 = bitcast i8* %ep to i16*\n\
+                   %v2 = load i16, i16* %p2\n\
+                   %r2 = sext i16 %v2 to i64\n\
+                   ret i64 %r2\n\
+                 c4:\n\
+                   %is4 = icmp eq i64 %es, 4\n\
+                   br i1 %is4, label %l4, label %l8\n\
+                 l4:\n\
+                   %p4 = bitcast i8* %ep to i32*\n\
+                   %v4 = load i32, i32* %p4\n\
+                   %r4 = sext i32 %v4 to i64\n\
+                   ret i64 %r4\n\
+                 l8:\n\
+                   %p8 = bitcast i8* %ep to i64*\n\
+                   %v8 = load i64, i64* %p8\n\
+                   ret i64 %v8\n\
+                 }\n\n\
+                 define void @agam_array_set_i64(i8* %ptr, i64 %idx, i64 %val) {\n\
+                 entry:\n\
+                   %arr = bitcast i8* %ptr to %AgamArray*\n\
+                   %es_p = getelementptr inbounds %AgamArray, %AgamArray* %arr, i32 0, i32 3\n\
+                   %es = load i64, i64* %es_p\n\
+                   %dp_f = getelementptr inbounds %AgamArray, %AgamArray* %arr, i32 0, i32 4\n\
+                   %dp = load i8*, i8** %dp_f\n\
+                   %off = mul i64 %idx, %es\n\
+                   %ep = getelementptr inbounds i8, i8* %dp, i64 %off\n\
+                   %is1 = icmp eq i64 %es, 1\n\
+                   br i1 %is1, label %s1, label %c2\n\
+                 s1:\n\
+                   %v1 = trunc i64 %val to i8\n\
+                   store i8 %v1, i8* %ep\n\
+                   ret void\n\
+                 c2:\n\
+                   %is2 = icmp eq i64 %es, 2\n\
+                   br i1 %is2, label %s2, label %c4\n\
+                 s2:\n\
+                   %v2 = trunc i64 %val to i16\n\
+                   %p2 = bitcast i8* %ep to i16*\n\
+                   store i16 %v2, i16* %p2\n\
+                   ret void\n\
+                 c4:\n\
+                   %is4 = icmp eq i64 %es, 4\n\
+                   br i1 %is4, label %s4, label %s8\n\
+                 s4:\n\
+                   %v4 = trunc i64 %val to i32\n\
+                   %p4 = bitcast i8* %ep to i32*\n\
+                   store i32 %v4, i32* %p4\n\
+                   ret void\n\
+                 s8:\n\
+                   %p8 = bitcast i8* %ep to i64*\n\
+                   store i64 %val, i64* %p8\n\
+                   ret void\n\
                  }\n\n",
             );
         }
@@ -3119,33 +3202,14 @@ impl LlvmEmitter {
                 if obj.ty == LlvmType::OpaquePtr {
                     self.register_external_decl(
                         "agam_array_alloc",
-                        "declare i8* @agam_array_alloc(i64, i64)",
+                        "declare i8* @agam_array_alloc(i64, i64, i64)",
                     );
-                    let arr_cast = format!("%arr_g_{}", self.fresh_temp_id());
-                    let dp_field = format!("%dp_f_{}", self.fresh_temp_id());
-                    let data_ptr = format!("%dp_{}", self.fresh_temp_id());
-                    let elem_ptr = format!("%ep_{}", self.fresh_temp_id());
                     let raw64 = format!("%raw64_{}", self.fresh_temp_id());
-                    writeln!(
+                    let _ = writeln!(
                         out,
-                        "  {} = bitcast i8* {} to %AgamArray*",
-                        arr_cast, obj.repr
-                    )
-                    .unwrap();
-                    writeln!(
-                        out,
-                        "  {} = getelementptr inbounds %AgamArray, %AgamArray* {}, i32 0, i32 3",
-                        dp_field, arr_cast
-                    )
-                    .unwrap();
-                    writeln!(out, "  {} = load i64*, i64** {}", data_ptr, dp_field).unwrap();
-                    writeln!(
-                        out,
-                        "  {} = getelementptr inbounds i64, i64* {}, i64 {}",
-                        elem_ptr, data_ptr, idx_coerced.repr
-                    )
-                    .unwrap();
-                    writeln!(out, "  {} = load i64, i64* {}", raw64, elem_ptr).unwrap();
+                        "  {} = call i64 @agam_array_get_i64(i8* {}, i64 {})",
+                        raw64, obj.repr, idx_coerced.repr
+                    );
                     let raw_ref = ValueRef::new(
                         LlvmType::Int(LlvmIntType {
                             bits: 64,
@@ -3155,14 +3219,13 @@ impl LlvmEmitter {
                         result_sign,
                     );
                     let final_ref = if result_ty == LlvmType::Float(LlvmFloatType::F64) {
-                        writeln!(out, "  {} = bitcast i64 {} to double", result_name, raw64)
-                            .unwrap();
+                        let _ =
+                            writeln!(out, "  {} = bitcast i64 {} to double", result_name, raw64);
                         ValueRef::new(result_ty, result_name.clone(), result_sign)
                     } else if result_ty == LlvmType::Float(LlvmFloatType::F32) {
                         let tmp32 = format!("%f32_i_{}", self.fresh_temp_id());
-                        writeln!(out, "  {} = trunc i64 {} to i32", tmp32, raw64).unwrap();
-                        writeln!(out, "  {} = bitcast i32 {} to float", result_name, tmp32)
-                            .unwrap();
+                        let _ = writeln!(out, "  {} = trunc i64 {} to i32", tmp32, raw64);
+                        let _ = writeln!(out, "  {} = bitcast i32 {} to float", result_name, tmp32);
                         ValueRef::new(result_ty, result_name.clone(), result_sign)
                     } else {
                         self.coerce_value(out, &raw_ref, result_ty)?
@@ -3208,40 +3271,17 @@ impl LlvmEmitter {
                 if obj.ty == LlvmType::OpaquePtr {
                     self.register_external_decl(
                         "agam_array_alloc",
-                        "declare i8* @agam_array_alloc(i64, i64)",
+                        "declare i8* @agam_array_alloc(i64, i64, i64)",
                     );
-                    let arr_cast = format!("%arr_s_{}", self.fresh_temp_id());
-                    let dp_field = format!("%dp_sf_{}", self.fresh_temp_id());
-                    let data_ptr = format!("%sdp_{}", self.fresh_temp_id());
-                    let elem_ptr = format!("%sep_{}", self.fresh_temp_id());
-                    writeln!(
-                        out,
-                        "  {} = bitcast i8* {} to %AgamArray*",
-                        arr_cast, obj.repr
-                    )
-                    .unwrap();
-                    writeln!(
-                        out,
-                        "  {} = getelementptr inbounds %AgamArray, %AgamArray* {}, i32 0, i32 3",
-                        dp_field, arr_cast
-                    )
-                    .unwrap();
-                    writeln!(out, "  {} = load i64*, i64** {}", data_ptr, dp_field).unwrap();
-                    writeln!(
-                        out,
-                        "  {} = getelementptr inbounds i64, i64* {}, i64 {}",
-                        elem_ptr, data_ptr, idx_coerced.repr
-                    )
-                    .unwrap();
                     let val64 = if val.ty == LlvmType::Float(LlvmFloatType::F64) {
                         let b = format!("%f64_b_{}", self.fresh_temp_id());
-                        writeln!(out, "  {} = bitcast double {} to i64", b, val.repr).unwrap();
+                        let _ = writeln!(out, "  {} = bitcast double {} to i64", b, val.repr);
                         b
                     } else if val.ty == LlvmType::Float(LlvmFloatType::F32) {
                         let b = format!("%f32_b_{}", self.fresh_temp_id());
                         let z = format!("%f32_z_{}", self.fresh_temp_id());
-                        writeln!(out, "  {} = bitcast float {} to i32", b, val.repr).unwrap();
-                        writeln!(out, "  {} = zext i32 {} to i64", z, b).unwrap();
+                        let _ = writeln!(out, "  {} = bitcast float {} to i32", b, val.repr);
+                        let _ = writeln!(out, "  {} = zext i32 {} to i64", z, b);
                         z
                     } else {
                         self.coerce_value(
@@ -3254,7 +3294,11 @@ impl LlvmEmitter {
                         )?
                         .repr
                     };
-                    writeln!(out, "  store i64 {}, i64* {}", val64, elem_ptr).unwrap();
+                    let _ = writeln!(
+                        out,
+                        "  call void @agam_array_set_i64(i8* {}, i64 {}, i64 {})",
+                        obj.repr, idx_coerced.repr, val64
+                    );
                     values.insert(
                         instr.result,
                         ValueRef::new(val.ty, val.repr.clone(), val.sign),
@@ -3280,10 +3324,10 @@ impl LlvmEmitter {
                     );
                 }
             }
-            Op::ArrayAlloc { len, cap, .. } => {
+            Op::ArrayAlloc { elem_ty, len, cap } => {
                 self.register_external_decl(
                     "agam_array_alloc",
-                    "declare i8* @agam_array_alloc(i64, i64)",
+                    "declare i8* @agam_array_alloc(i64, i64, i64)",
                 );
                 let l = get_value(values, *len)?;
                 let c = get_value(values, *cap)?;
@@ -3293,12 +3337,12 @@ impl LlvmEmitter {
                 });
                 let l64 = self.coerce_value(out, &l, i64_ty)?;
                 let c64 = self.coerce_value(out, &c, i64_ty)?;
-                writeln!(
+                let elem_size = agam_mir::ir::scalar_elem_byte_size(*elem_ty);
+                let _ = writeln!(
                     out,
-                    "  {} = call i8* @agam_array_alloc(i64 {}, i64 {})",
-                    result_name, l64.repr, c64.repr
-                )
-                .unwrap();
+                    "  {} = call i8* @agam_array_alloc(i64 {}, i64 {}, i64 {})",
+                    result_name, l64.repr, c64.repr, elem_size
+                );
                 values.insert(
                     instr.result,
                     ValueRef::new(LlvmType::OpaquePtr, result_name.clone(), result_sign),
@@ -4260,7 +4304,11 @@ impl LlvmEmitter {
                 default,
             } => {
                 let discr = get_value(values, *discriminant)?;
-                let discr = self.coerce_value(out, &discr, LlvmType::default_int())?;
+                let switch_int = LlvmType::Int(LlvmIntType {
+                    bits: 64,
+                    signed: true,
+                });
+                let discr = self.coerce_value(out, &discr, switch_int)?;
                 let cases = cases
                     .iter()
                     .map(|(value, target)| format!("i64 {}, label %block_{}", value, target.0))
