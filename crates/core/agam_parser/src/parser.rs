@@ -1398,7 +1398,7 @@ impl Parser {
                 let span = Span::new(
                     tok.span.source_id,
                     tok.span.start,
-                    segments.last().unwrap().span.end,
+                    segments.last().map(|s| s.span.end).unwrap_or(tok.span.end),
                 );
                 let path = Path {
                     segments: segments.clone(),
@@ -1446,11 +1446,13 @@ impl Parser {
                     });
                 }
 
-                if segments.len() == 1 {
+                if segments.len() == 1
+                    && let Some(ident) = segments.pop()
+                {
                     Ok(Expr {
                         id,
                         span: tok.span,
-                        kind: ExprKind::Identifier(segments.pop().unwrap()),
+                        kind: ExprKind::Identifier(ident),
                     })
                 } else {
                     Ok(Expr {
@@ -2390,7 +2392,10 @@ impl Parser {
                 pats.push(self.parse_single_pattern()?);
             }
             let id = self.node_id();
-            let span = pats.first().unwrap().span.merge(pats.last().unwrap().span);
+            let span = match (pats.first(), pats.last()) {
+                (Some(first), Some(last)) => first.span.merge(last.span),
+                _ => Span::dummy(),
+            };
             Ok(Pattern {
                 id,
                 span,
@@ -2431,7 +2436,7 @@ impl Parser {
                 let span = Span::new(
                     tok.span.source_id,
                     tok.span.start,
-                    segments.last().unwrap().span.end,
+                    segments.last().map(|s| s.span.end).unwrap_or(tok.span.end),
                 );
                 let path = Path {
                     segments: segments.clone(),
@@ -2465,11 +2470,14 @@ impl Parser {
                     });
                 }
 
+                let name = segments
+                    .pop()
+                    .unwrap_or_else(|| Ident::new(&tok.lexeme, tok.span));
                 Ok(Pattern {
                     id,
                     span: tok.span,
                     kind: PatternKind::Identifier {
-                        name: segments.pop().unwrap(),
+                        name,
                         mutable: false,
                     },
                 })
@@ -2539,7 +2547,10 @@ impl Parser {
         let span = Span::new(
             first.span.source_id,
             first.span.start,
-            segments.last().unwrap().span.end,
+            segments
+                .last()
+                .map(|s| s.span.end)
+                .unwrap_or(first.span.end),
         );
         Ok(Path { segments, span })
     }
