@@ -34,6 +34,8 @@ pub struct MirLowering {
     array_locals: std::collections::HashMap<String, TypeId>,
     /// Tracks array SSA values -> element TypeId.
     array_values: std::collections::HashMap<ValueId, TypeId>,
+    /// Tracks functions that return an array -> element TypeId.
+    fn_array_returns: std::collections::HashMap<String, TypeId>,
     loop_stack: Vec<LoopContext>,
 }
 
@@ -51,6 +53,7 @@ impl MirLowering {
             var_aliases: std::collections::HashMap::new(),
             array_locals: std::collections::HashMap::new(),
             array_values: std::collections::HashMap::new(),
+            fn_array_returns: std::collections::HashMap::new(),
             loop_stack: Vec::new(),
         }
     }
@@ -68,6 +71,7 @@ impl MirLowering {
             var_aliases: std::collections::HashMap::new(),
             array_locals: std::collections::HashMap::new(),
             array_values: std::collections::HashMap::new(),
+            fn_array_returns: std::collections::HashMap::new(),
             loop_stack: Vec::new(),
         }
     }
@@ -211,12 +215,22 @@ impl MirLowering {
             }
         }
 
+        let blocks = std::mem::take(&mut self.blocks);
+        for b in &blocks {
+            if let Terminator::Return(ret_val) = &b.terminator
+                && let Some(&elem_ty) = self.array_values.get(ret_val)
+            {
+                self.fn_array_returns.insert(func.name.clone(), elem_ty);
+                break;
+            }
+        }
+
         MirFunction {
             name: func.name.clone(),
             generics: func.generics.iter().map(|g| g.name.clone()).collect(),
             params,
             return_ty: func.return_ty,
-            blocks: std::mem::take(&mut self.blocks),
+            blocks,
             entry,
             target: func.target,
             gpu_config: func.gpu_config.clone(),
@@ -421,13 +435,17 @@ impl MirLowering {
                         .unwrap_or_else(|| name.clone()),
                     _ => "__indirect_call".into(),
                 };
-                self.emit(
+                let call_val = self.emit(
                     ty,
                     Op::Call {
-                        callee: callee_name,
+                        callee: callee_name.clone(),
                         args: arg_vals,
                     },
-                )
+                );
+                if let Some(&elem_ty) = self.fn_array_returns.get(&callee_name) {
+                    self.array_values.insert(call_val, elem_ty);
+                }
+                call_val
             }
 
             HirExprKind::MethodCall {
@@ -435,6 +453,24 @@ impl MirLowering {
                 method,
                 args,
             } => {
+                if let HirExprKind::Var(type_name) = &object.kind {
+                    let qualified = format!("{type_name}::{method}");
+                    if self.known_methods.values().any(|q| q == &qualified) {
+                        let arg_vals: Vec<ValueId> =
+                            args.iter().map(|a| self.lower_expr(a)).collect();
+                        let call_val = self.emit(
+                            ty,
+                            Op::Call {
+                                callee: qualified.clone(),
+                                args: arg_vals,
+                            },
+                        );
+                        if let Some(&elem_ty) = self.fn_array_returns.get(&qualified) {
+                            self.array_values.insert(call_val, elem_ty);
+                        }
+                        return call_val;
+                    }
+                }
                 let obj_val = self.lower_expr(object);
                 if method == "len" && args.is_empty() && self.array_values.contains_key(&obj_val) {
                     return self.emit(self.types.i64(), Op::ArrayLen { object: obj_val });
