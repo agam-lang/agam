@@ -614,7 +614,9 @@ fn emit_kernel_function_with_adapter(
     func: &MirFunction,
     adapter: &dyn crate::gpu_adapter::GpuTargetAdapter,
 ) {
-    let config = func.gpu_config.as_ref().unwrap();
+    let Some(config) = func.gpu_config.as_ref() else {
+        return;
+    };
     let mangled = mangle_kernel_name(&func.name);
     let layout = analyze_kernel_layout(func);
 
@@ -702,18 +704,21 @@ fn emit_kernel_instruction(
         Op::UnOp { op, operand } => {
             let operand_ty = kernel_value_type(layout, *operand);
             match op {
-                MirUnOp::Neg if is_float_ir(operand_ty) => write!(
-                    out,
-                    "  %v{} = fsub {} 0.0, %v{}\n",
-                    id, operand_ty, operand.0
-                )
-                .unwrap(),
-                MirUnOp::Neg => {
-                    write!(out, "  %v{} = sub {} 0, %v{}\n", id, operand_ty, operand.0).unwrap()
+                MirUnOp::Neg if is_float_ir(operand_ty) => {
+                    let _ = write!(
+                        out,
+                        "  %v{} = fsub {} 0.0, %v{}\n",
+                        id, operand_ty, operand.0
+                    );
                 }
-                MirUnOp::Not => write!(out, "  %v{} = xor i1 %v{}, true\n", id, operand.0).unwrap(),
+                MirUnOp::Neg => {
+                    let _ = write!(out, "  %v{} = sub {} 0, %v{}\n", id, operand_ty, operand.0);
+                }
+                MirUnOp::Not => {
+                    let _ = write!(out, "  %v{} = xor i1 %v{}, true\n", id, operand.0);
+                }
                 MirUnOp::BitNot => {
-                    write!(out, "  %v{} = xor {} %v{}, -1\n", id, operand_ty, operand.0).unwrap()
+                    let _ = write!(out, "  %v{} = xor {} %v{}, -1\n", id, operand_ty, operand.0);
                 }
             }
         }
@@ -1021,60 +1026,69 @@ fn emit_gpu_intrinsic(
     args: &[agam_mir::ir::ValueId],
 ) {
     match kind {
-        GpuIntrinsicKind::ThreadIdX => write!(
-            out,
-            "  %v{} = call i32 @llvm.nvvm.read.ptx.sreg.tid.x()\n",
-            id
-        )
-        .unwrap(),
-        GpuIntrinsicKind::ThreadIdY => write!(
-            out,
-            "  %v{} = call i32 @llvm.nvvm.read.ptx.sreg.tid.y()\n",
-            id
-        )
-        .unwrap(),
-        GpuIntrinsicKind::ThreadIdZ => write!(
-            out,
-            "  %v{} = call i32 @llvm.nvvm.read.ptx.sreg.tid.z()\n",
-            id
-        )
-        .unwrap(),
-        GpuIntrinsicKind::BlockDimX => write!(
-            out,
-            "  %v{} = call i32 @llvm.nvvm.read.ptx.sreg.ntid.x()\n",
-            id
-        )
-        .unwrap(),
-        GpuIntrinsicKind::BlockDimY => write!(
-            out,
-            "  %v{} = call i32 @llvm.nvvm.read.ptx.sreg.ntid.y()\n",
-            id
-        )
-        .unwrap(),
-        GpuIntrinsicKind::BlockDimZ => write!(
-            out,
-            "  %v{} = call i32 @llvm.nvvm.read.ptx.sreg.ntid.z()\n",
-            id
-        )
-        .unwrap(),
-        GpuIntrinsicKind::BlockIdX => write!(
-            out,
-            "  %v{} = call i32 @llvm.nvvm.read.ptx.sreg.ctaid.x()\n",
-            id
-        )
-        .unwrap(),
-        GpuIntrinsicKind::BlockIdY => write!(
-            out,
-            "  %v{} = call i32 @llvm.nvvm.read.ptx.sreg.ctaid.y()\n",
-            id
-        )
-        .unwrap(),
-        GpuIntrinsicKind::BlockIdZ => write!(
-            out,
-            "  %v{} = call i32 @llvm.nvvm.read.ptx.sreg.ctaid.z()\n",
-            id
-        )
-        .unwrap(),
+        GpuIntrinsicKind::ThreadIdX => {
+            let _ = write!(
+                out,
+                "  %v{} = call i32 @llvm.nvvm.read.ptx.sreg.tid.x()\n",
+                id
+            );
+        }
+        GpuIntrinsicKind::ThreadIdY => {
+            let _ = write!(
+                out,
+                "  %v{} = call i32 @llvm.nvvm.read.ptx.sreg.tid.y()\n",
+                id
+            );
+        }
+        GpuIntrinsicKind::ThreadIdZ => {
+            let _ = write!(
+                out,
+                "  %v{} = call i32 @llvm.nvvm.read.ptx.sreg.tid.z()\n",
+                id
+            );
+        }
+        GpuIntrinsicKind::BlockDimX => {
+            let _ = write!(
+                out,
+                "  %v{} = call i32 @llvm.nvvm.read.ptx.sreg.ntid.x()\n",
+                id
+            );
+        }
+        GpuIntrinsicKind::BlockDimY => {
+            let _ = write!(
+                out,
+                "  %v{} = call i32 @llvm.nvvm.read.ptx.sreg.ntid.y()\n",
+                id
+            );
+        }
+        GpuIntrinsicKind::BlockDimZ => {
+            let _ = write!(
+                out,
+                "  %v{} = call i32 @llvm.nvvm.read.ptx.sreg.ntid.z()\n",
+                id
+            );
+        }
+        GpuIntrinsicKind::BlockIdX => {
+            let _ = write!(
+                out,
+                "  %v{} = call i32 @llvm.nvvm.read.ptx.sreg.ctaid.x()\n",
+                id
+            );
+        }
+        GpuIntrinsicKind::BlockIdY => {
+            let _ = write!(
+                out,
+                "  %v{} = call i32 @llvm.nvvm.read.ptx.sreg.ctaid.y()\n",
+                id
+            );
+        }
+        GpuIntrinsicKind::BlockIdZ => {
+            let _ = write!(
+                out,
+                "  %v{} = call i32 @llvm.nvvm.read.ptx.sreg.ctaid.z()\n",
+                id
+            );
+        }
         GpuIntrinsicKind::Barrier => {
             let _ = write!(out, "  call void @llvm.nvvm.barrier0()\n");
             let _ = write!(out, "  %v{} = add i32 0, 0\n", id); // dummy result
@@ -1130,41 +1144,45 @@ fn emit_gpu_intrinsic(
                 let _ = write!(out, "  ; ERROR: BallotSync needs 2 args\n");
             }
         }
-        GpuIntrinsicKind::NvvmSin => write!(
-            out,
-            "  %v{} = call float @llvm.nvvm.sin.approx.f(float %v{})\n",
-            id, args[0].0
-        )
-        .unwrap(),
-        GpuIntrinsicKind::NvvmCos => write!(
-            out,
-            "  %v{} = call float @llvm.nvvm.cos.approx.f(float %v{})\n",
-            id, args[0].0
-        )
-        .unwrap(),
-        GpuIntrinsicKind::NvvmSqrt => write!(
-            out,
-            "  %v{} = call float @llvm.nvvm.sqrt.approx.f(float %v{})\n",
-            id, args[0].0
-        )
-        .unwrap(),
-        GpuIntrinsicKind::NvvmExp => write!(
-            out,
-            "  %v{} = call float @llvm.nvvm.ex2.approx.f(float %v{})\n",
-            id, args[0].0
-        )
-        .unwrap(),
+        GpuIntrinsicKind::NvvmSin => {
+            let _ = write!(
+                out,
+                "  %v{} = call float @llvm.nvvm.sin.approx.f(float %v{})\n",
+                id, args[0].0
+            );
+        }
+        GpuIntrinsicKind::NvvmCos => {
+            let _ = write!(
+                out,
+                "  %v{} = call float @llvm.nvvm.cos.approx.f(float %v{})\n",
+                id, args[0].0
+            );
+        }
+        GpuIntrinsicKind::NvvmSqrt => {
+            let _ = write!(
+                out,
+                "  %v{} = call float @llvm.nvvm.sqrt.approx.f(float %v{})\n",
+                id, args[0].0
+            );
+        }
+        GpuIntrinsicKind::NvvmExp => {
+            let _ = write!(
+                out,
+                "  %v{} = call float @llvm.nvvm.ex2.approx.f(float %v{})\n",
+                id, args[0].0
+            );
+        }
         GpuIntrinsicKind::CooperativeMatrixLoad => {
-            write!(out, "  ; cooperative_matrix_load %v{}\n", id).unwrap()
+            let _ = write!(out, "  ; cooperative_matrix_load %v{}\n", id);
         }
         GpuIntrinsicKind::CooperativeMatrixStore => {
-            write!(out, "  ; cooperative_matrix_store\n").unwrap()
+            let _ = write!(out, "  ; cooperative_matrix_store\n");
         }
         GpuIntrinsicKind::CooperativeMatrixMulAdd => {
-            write!(out, "  ; cooperative_matrix_mma %v{}\n", id).unwrap()
+            let _ = write!(out, "  ; cooperative_matrix_mma %v{}\n", id);
         }
         GpuIntrinsicKind::CooperativeMatrixLength => {
-            write!(out, "  ; cooperative_matrix_length %v{}\n", id).unwrap()
+            let _ = write!(out, "  ; cooperative_matrix_length %v{}\n", id);
         }
     }
 }
