@@ -3811,7 +3811,10 @@ impl LlvmEmitter {
 
             let int_ty = common_int_type(lhs.ty, rhs.ty)
                 .or_else(|| result_ty.int_spec())
-                .unwrap_or_else(|| LlvmType::default_int().int_spec().unwrap());
+                .unwrap_or(LlvmIntType {
+                    bits: 32,
+                    signed: true,
+                });
             let target_ty = LlvmType::Int(int_ty);
             let lhs = self.coerce_value(out, lhs, target_ty)?;
             let rhs = self.coerce_value(out, rhs, target_ty)?;
@@ -3903,7 +3906,10 @@ impl LlvmEmitter {
         let int_ty = result_ty
             .int_spec()
             .or_else(|| common_int_type(lhs.ty, rhs.ty))
-            .unwrap_or_else(|| LlvmType::default_int().int_spec().unwrap());
+            .unwrap_or(LlvmIntType {
+                bits: 32,
+                signed: true,
+            });
         let target_ty = LlvmType::Int(int_ty);
         let lhs = self.coerce_value(out, lhs, target_ty)?;
         let rhs = self.coerce_value(out, rhs, target_ty)?;
