@@ -1369,21 +1369,21 @@ impl AgamJit {
                 value,
             } => {
                 let obj = lookup_value(values, *object)?;
+                let idx_ty = value_type(layout, *index);
+                let val_ty = value_type(layout, *value);
+                let i64_ty = JitType::Int {
+                    bits: 64,
+                    signed: true,
+                };
+                let idx64 = self.coerce_value(
+                    builder,
+                    lookup_value(values, *index)?,
+                    idx_ty,
+                    i64_ty,
+                    mem_flags,
+                )?;
+                let raw_val = lookup_value(values, *value)?;
                 if value_type(layout, *object) == JitType::OpaquePtr {
-                    let idx_ty = value_type(layout, *index);
-                    let val_ty = value_type(layout, *value);
-                    let i64_ty = JitType::Int {
-                        bits: 64,
-                        signed: true,
-                    };
-                    let idx64 = self.coerce_value(
-                        builder,
-                        lookup_value(values, *index)?,
-                        idx_ty,
-                        i64_ty,
-                        mem_flags,
-                    )?;
-                    let raw_val = lookup_value(values, *value)?;
                     let val64 = if val_ty == JitType::Float64 {
                         builder.ins().bitcast(
                             types::I64,
@@ -1409,10 +1409,24 @@ impl AgamJit {
                     builder.ins().call(fn_ref, &[obj, idx64, val64]);
                     Ok(raw_val)
                 } else {
-                    Err(
-                        "indexed aggregate stores are not yet supported by the Cranelift JIT slice"
-                            .into(),
-                    )
+                    let elem_cl_ty = val_ty.clif_type(pointer_type);
+                    let elem_bytes = i64::from(elem_cl_ty.bytes());
+                    let ptr_int_ty = JitType::Int {
+                        bits: pointer_type.bits() as u16,
+                        signed: false,
+                    };
+                    let base_ptr = self.coerce_value(
+                        builder,
+                        obj,
+                        value_type(layout, *object),
+                        ptr_int_ty,
+                        mem_flags,
+                    )?;
+                    let idx_ptr = self.coerce_value(builder, idx64, i64_ty, ptr_int_ty, mem_flags)?;
+                    let offset = builder.ins().imul_imm(idx_ptr, elem_bytes);
+                    let addr = builder.ins().iadd(base_ptr, offset);
+                    builder.ins().store(mem_flags, raw_val, addr, 0);
+                    Ok(raw_val)
                 }
             }
             Op::ArrayAlloc { elem_ty, len, cap } => {
